@@ -32,7 +32,7 @@ A cycle-synchronous FPGA core of the **Game Park GP32** handheld console (Samsun
 
 ## Installation & Usage on MiSTer
 
-1. Copy the compiled core bitstream (`GP32_YYYYMMDD.rbf`, or `output_files/GP32.rbf` renamed) to `/media/fat/_Console/` on your MiSTer SD card.
+1. Copy the compiled core bitstream from [`releases/`](releases/) (e.g., `releases/GP32_20261205.rbf`) or GitHub Releases to `/media/fat/_Console/` on your MiSTer SD card.
 2. *(Optional, required for full BIOS boot and `.smc` cards)* Place a 512 KB GP32 BIOS dump (e.g., official European `1.5.7`, `1.6.6`, EuroFW, Slubman, or PacRom) at:
    ```text
    /media/fat/games/GP32/boot0.rom
