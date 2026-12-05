@@ -66,7 +66,7 @@ Additional button swaps (`A/B`, `L/R`, `Select/Start`) and `Select` combos (`L+R
 
 - **Stubbed:** UART0/1 (Chatboard), USB Host/Device (PC-Link), I²C (`0x1540_0000`), SPI, MMC, RF Link multiplayer, and STN LCD modes.
 - **Audio:** Playback (TX) only; microphone/line-in recording is not implemented.
-- **CPU Overclocking:** Real GP32 consoles run at 40/66/133 MHz (some up to 166 MHz). This core runs at an exact **80.00 MHz** master clock with 1-cycle split 16 KB caches and an 8-entry coalescing write FIFO (~42–43 MIPS full-SoC, comparable to ~100–120+ MHz real hardware on typical workloads).
+- **CPU Speed Ceiling (> 80 MHz Overclocking):** Dynamic on-the-fly CPU scaling via `MPLLCON`/`CLKSLOW`/`CLKDIVN` is active by default (`Auto (MPLLCON)`): any speed up to **80.00 MHz** (12, 40, 66 MHz, etc.) runs at its exact requested clock, while software requesting **> 80 MHz** (100, 133, 166 MHz) is capped at the **80.00 MHz** master clock ceiling (`HCLK`/`PCLK`/timers/audio still run at exact real-time). Thanks to the 1-cycle split 16 KB caches and 8-entry coalescing write FIFO, 80 MHz delivers ~42–43 MIPS full-SoC (comparable to ~100–120+ MHz real hardware on typical workloads).
 
 ---
 
