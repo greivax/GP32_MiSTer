@@ -85,7 +85,14 @@ This repository includes two hardware-verified GP32 diagnostic ROMs built with p
 - **`tools/gp32_bench.fxe`** — 16-test CPU/cache/SDRAM/LCD micro-benchmark suite (`40 MHz` / `66 MHz` / `132 MHz` / `BIOS ORIG`).
 - **`tools/gp32_testrom.fxe`** — 16-test deterministic ARM920T + S3C2400X01 accuracy & timing ROM (`16/16 PASS`, `ARCH CRC: D6DBD6E6` on both real GP32 BLU and `GP32_MiSTer`).
 
-See [`tools/README.md`](tools/README.md) for full documentation, controls, real-hardware comparison tables, and rebuild instructions.
+| Platform | `gp32_testrom` | `ARCH CRC` | `gp32_bench` Timing |
+|---|---|---|---|
+| **Real GP32 BLU** | **16/16 PASS** | **`D6DBD6E6`** | Reference silicon (`ID: 41129200`) |
+| **`GP32_MiSTer` (DE10-Nano)** | **16/16 PASS** | **`D6DBD6E6`** | Exact CPI @ 40 MHz (`ID: 41129200`) |
+| **MAME 0.289 (`gp32`)** | 10/16 PASS | `616DF4A6` | All `0` ticks / `0.00 CPI` (`ID: 41059000`) |
+| **GeePee32 v0.44** | Halts at #05 Thumb *(5/16 diagnostic)* | `75167C7D` | Segfaults on #10 Thumb / all `0` ticks (`ID: 00000000`) |
+
+See [`tools/README.md`](tools/README.md) for full test-by-test comparisons, screenshots, controls, and rebuild instructions.
 
 ---
 

@@ -106,6 +106,58 @@ Press **`L`** or **`R`** on Page 1 to view Page 2:
 
 ---
 
+## 3. Comparison vs. Software Emulators (MAME 0.289 & GeePee32 v0.44)
+
+Both `gp32_testrom` and `gp32_bench` were executed on **MAME 0.289 (`gp32`)** and **GeePee32 v0.44** (booted via an open-source 512 KB loader BIOS built from `rtl/mem/gp32_boot_stub_rom.sv` configured to 40 MHz `1:1:2` with `SWI 0x0D` support).
+
+### `gp32_testrom` Results
+
+| # | Test | Real GP32 BLU | `GP32_MiSTer` (DE10-Nano) | MAME 0.289 (`gp32`) | GeePee32 v0.44 |
+|---|---|---|---|---|---|
+| — | **Total Score** | **16/16** | **16/16** | **10/16** | **Halts at #05** *(5/16 diagnostic)* |
+| — | **`ARCH CRC`** | **`D6DBD6E6`** | **`D6DBD6E6`** | `616DF4A6` | `75167C7D` *(w/ #05 & MMU bypassed)* |
+| `01` | `SHIFT_EDGE` | PASS (`1723E8FD`) | PASS (`1723E8FD`) | PASS (`1723E8FD`) | PASS (`1723E8FD`) |
+| `02` | `PC_OFFSETS` | PASS (`BFC16259`) | PASS (`BFC16259`) | **FAIL** (`660A4BB4`, `STR PC+8`) | **FAIL** (`660A4BB4`, `STR PC+8`) |
+| `03` | `UNALIGN_LD` | PASS (`B3CB6AC5`) | PASS (`B3CB6AC5`) | PASS (`B3CB6AC5`) | PASS (`B3CB6AC5`) |
+| `04` | `MUL_64BIT` | PASS (`A1304212`) | PASS (`A1304212`) | PASS (`A1304212`) | **FAIL** (`C6427E53`) |
+| `05` | `THUMB_ISA` | PASS (`ECA8DA92`) | PASS (`ECA8DA92`) | PASS (`ECA8DA92`) | **HALT** *(executes Thumb as ARM32 @ `0x0C000D28`)* |
+| `06` | `MODE_BANK` | PASS (`29B7BB96`) | PASS (`29B7BB96`) | PASS (`29B7BB96`) | PASS (`29B7BB96`) |
+| `07` | `TMR_LOCK` | PASS (`000003E9`) | PASS (`000003E9`) | **FAIL** (`00000FA0`, 4× off) | **FAIL** (`00000FA0`, 4× off) |
+| `08` | `WFI_IRQ10` | PASS (`77770A01`) | PASS (`77770A01`) | **FAIL** (`00000000`) | **FAIL** *(skipped after fault)* |
+| `09` | `BANK0_MIR` | PASS (`E38110C0`) | PASS (`E38110C0`) | **FAIL** (`00000000`) | **FAULT** *(memory dialog on `0x40000080`)* |
+| `10` | `SMC_CACHE` | PASS (`00001122`) | PASS (`00001122`) | PASS (`00001122`) | PASS (`00001122`) |
+| `11` | `DMA0_COPY` | PASS (`45E439F5`) | PASS (`45E439F5`) | PASS (`45E439F5`) | PASS (`45E439F5`) |
+| `12` | `MMU_TRANS` | PASS (`26F3B0E8`) | PASS (`26F3B0E8`) | PASS (`26F3B0E8`) | **FAIL** *(skipped after fault)* |
+| `13` | `MMU_DABT` | PASS (`2A03B2EF`) | PASS (`2A03B2EF`) | PASS (`2A03B2EF`) | **FAIL** *(skipped after fault)* |
+| `14` | `MMU_PABT` | PASS (`B0000004`) | PASS (`B0000004`) | PASS (`B0000004`) | **FAIL** *(skipped after fault)* |
+| `15` | `LCD_LINE` | PASS (`000013EC`) | PASS (`00001E2A`) | **FAIL** (`00000000`, no live `LINECNT`) | **FAIL** (`00000000`, no live `LINECNT`) |
+| `16` | `PIPE_RACE` | PASS (`64853661`) | PASS (`6484355D`) | **FAIL** (`64646464`, flat 100%) | **FAIL** (`64646464`, flat 100%) |
+
+### `gp32_bench` & Microarchitecture Summary
+
+| Metric | Real GP32 BLU | `GP32_MiSTer` | MAME 0.289 | GeePee32 v0.44 |
+|---|---|---|---|---|
+| **CP15 Main ID (`c0`)** | `41129200` (ARM920T) | `41129200` (ARM920T) | `41059000` *(ARM9TDMI rev0)* | `00000000` *(unimplemented)* |
+| **CP15 Control (`c1`)** | `00000078` | `00000078` | `00000070` | `00000000` |
+| **`LDR_USE / LDR_IND`** | `133%` | `132%` | `100%` *(no interlock)* | `100%` *(no interlock)* |
+| **`MUL_8B / MUL_32B`** | `54%` | `53%` | `100%` *(no early-out)* | `100%` *(no early-out)* |
+| **`DC_STRD / DC_SEQ`** | `97%` | `93%` | `100%` *(no cache timing)* | `100%` *(no cache timing)* |
+| **`DMA0 1KB COPY`** | `1697` ticks | `1456` ticks | `0` ticks *(instantaneous)* | `0` ticks *(instantaneous)* |
+| **`LCD 100 LINES`** | `5100` ticks | `7722` ticks | `0` ticks *(no live scanline)* | `0` ticks *(no live scanline)* |
+| **16 `gp32_bench` Ticks** | Real silicon CPI | Exact CPI parity @ 40 MHz | **All `0` (`0.00 CPI / 0.00 Hz`)** | **Unmodified segfaults (`0xC0000005` on #10 Thumb); all `0` when bypassed** |
+
+### Emulator Screenshots
+
+| MAME 0.289 (`gp32_testrom` P1) | MAME 0.289 (`gp32_testrom` P2) | MAME 0.289 (`gp32_bench`) |
+|---|---|---|
+| ![MAME testrom P1](screenshots/mame_testrom_p1.png) | ![MAME testrom P2](screenshots/mame_testrom_p2.png) | ![MAME bench](screenshots/mame_bench_40m.png) |
+
+| GeePee32 v0.44 (`gp32_testrom`, Thumb/MMU bypassed) | GeePee32 v0.44 (`gp32_bench`, #10 Thumb bypassed) |
+|---|---|
+| ![GeePee32 testrom P1](screenshots/geepee_testrom_p1.png) | ![GeePee32 bench](screenshots/geepee_bench_66m.png) |
+
+---
+
 ## Rebuilding from Source
 
 Both scripts are self-contained Python 3 assemblers (no external ARM toolchain required):
