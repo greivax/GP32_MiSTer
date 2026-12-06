@@ -108,30 +108,46 @@ module s3c2400_lcd #(
     assign reg_offsize   = reg_lcdsaddr3[21:11];
 
     // =========================================================================
-    // 256x16 Dual-Port Palette RAM (+0x400 .. +0x7FF, inferred M10K)
+    // 256x16 Dual-Port Palette RAM (+0x400 .. +0x7FF)
+    // Split into byte-lane Simple Dual-Port M10Ks (4 x 256x8) so Quartus infers
+    // dedicated M10K blocks instead of 4,096 flip-flops + ~3,500 ALMs of muxing.
     // =========================================================================
-    logic [15:0] pal_ram [0:255];
+    logic [7:0]  pal_dma_lo  [0:255];
+    logic [7:0]  pal_dma_hi  [0:255];
+    logic [7:0]  pal_mmio_lo [0:255];
+    logic [7:0]  pal_mmio_hi [0:255];
+    logic [7:0]  pal_mmio_lo_q, pal_mmio_hi_q;
+    logic [7:0]  pal_dma_lo_q,  pal_dma_hi_q;
     logic [15:0] pal_mmio_q;
     logic [15:0] pal_dma_q;
     logic [7:0]  pal_dma_addr;
     logic        pal_sel;
+    logic        pal_we_lo, pal_we_hi;
     logic        was_pal_read;
     logic [31:0] reg_rdata;
 
-    assign pal_sel = (mmio_addr[11:10] == 2'b01);
+    assign pal_sel    = (mmio_addr[11:10] == 2'b01);
+    assign pal_we_lo  = mmio_sel && pal_sel && mmio_we && mmio_be[0];
+    assign pal_we_hi  = mmio_sel && pal_sel && mmio_we && mmio_be[1];
+    assign pal_mmio_q = {pal_mmio_hi_q, pal_mmio_lo_q};
+    assign pal_dma_q  = {pal_dma_hi_q,  pal_dma_lo_q};
 
     always_ff @(posedge clk_sys) begin
-        if (mmio_sel && pal_sel) begin
-            if (mmio_we) begin
-                if (mmio_be[0]) pal_ram[mmio_addr[9:2]][7:0]  <= mmio_wdata[7:0];
-                if (mmio_be[1]) pal_ram[mmio_addr[9:2]][15:8] <= mmio_wdata[15:8];
-            end
-            pal_mmio_q <= pal_ram[mmio_addr[9:2]];
+        if (pal_we_lo) begin
+            pal_dma_lo[mmio_addr[9:2]]  <= mmio_wdata[7:0];
+            pal_mmio_lo[mmio_addr[9:2]] <= mmio_wdata[7:0];
         end
+        pal_mmio_lo_q <= pal_mmio_lo[mmio_addr[9:2]];
+        pal_dma_lo_q  <= pal_dma_lo[pal_dma_addr];
     end
 
     always_ff @(posedge clk_sys) begin
-        pal_dma_q <= pal_ram[pal_dma_addr];
+        if (pal_we_hi) begin
+            pal_dma_hi[mmio_addr[9:2]]  <= mmio_wdata[15:8];
+            pal_mmio_hi[mmio_addr[9:2]] <= mmio_wdata[15:8];
+        end
+        pal_mmio_hi_q <= pal_mmio_hi[mmio_addr[9:2]];
+        pal_dma_hi_q  <= pal_dma_hi[pal_dma_addr];
     end
 
     assign mmio_rdata = was_pal_read ? {16'd0, pal_mmio_q} : reg_rdata;
