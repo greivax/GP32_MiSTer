@@ -7,9 +7,10 @@ module gp32_top #(
     parameter int RTC_TICK_DIV     = 625000,// 80.00 MHz / 128 Hz (520833 at 66.67 MHz)
     parameter bit USE_ARM9         = 1'b1,  // 1 = 5-stage pipelined gp32_arm9 + split 16KB I/D caches; 0 = legacy gba_cpu
     parameter bit ENABLE_IRAM_4000 = 1'b1,  // 0 = Real S3C2400X01 Bank 0 alias (GP32.sv); 1 = Legacy sim mailbox
-    parameter bit CLK_SYS_66M      = 1'b0,  // 0 = 80.00 MHz (MiSTer); 1 = 66.6667 MHz (Analogue Pocket)
-    parameter bit NO_ROT_FB        = 1'b0,  // 0 = 320x240 rotation FB (MiSTer); 1 = 2-line 240x320 streamer (Pocket)
-    parameter bit ENABLE_DBG_OSD   = 1'b1   // 1 = Include gp32_debug_osd overlay (MiSTer); 0 = Bypass (Pocket)
+    parameter bit CLK_SYS_66M         = 1'b0,  // 0 = 80.00 MHz (MiSTer); 1 = 66.6667 MHz (Analogue Pocket)
+    parameter bit NO_ROT_FB           = 1'b0,  // 0 = 320x240 rotation FB (MiSTer); 1 = 2-line 240x320 streamer (Pocket)
+    parameter bit ENABLE_DBG_OSD      = 1'b1,  // 1 = Include gp32_debug_osd overlay (MiSTer); 0 = Bypass (Pocket)
+    parameter bit COLD_RST_KEEPS_BIOS = 1'b0   // 0 = dbg_cold_reset clears BIOS+GXB (MiSTer); 1 = clears GXB only to boot BIOS (Pocket)
 ) (
     input  logic        clk_sys,          // 80.00 MHz master system clock
     input  logic        rst_mem_in,       // Memory/ioctl reset (PLL unlock only — stays low during MiSTer RESET so boot0.rom autoloads!)
@@ -153,6 +154,7 @@ module gp32_top #(
     /* verilator lint_off PROCASSINIT */
     logic        bios_loaded_persist = 1'b0;
     logic        gxb_loaded_persist  = 1'b0;
+    logic        gxb_suppressed      = 1'b0; // Suppresses stale u_ioctl_loader.gxb_loaded after WDT/Cold-Reset BIOS reboot
     logic [23:0] dbg_bios_bytes_p    = 24'd0;
     logic [31:0] dbg_bios_word0_p    = 32'd0;
     logic [23:0] dbg_gxb_bytes_p     = 24'd0;
@@ -184,10 +186,13 @@ module gp32_top #(
 
     always_ff @(posedge clk_sys) begin
         if (dbg_cold_reset) begin
-            bios_loaded_persist <= 1'b0;
+            if (!COLD_RST_KEEPS_BIOS) begin
+                bios_loaded_persist <= 1'b0;
+                dbg_bios_bytes_p    <= 24'd0;
+                dbg_bios_word0_p    <= 32'd0;
+            end
             gxb_loaded_persist  <= 1'b0;
-            dbg_bios_bytes_p    <= 24'd0;
-            dbg_bios_word0_p    <= 32'd0;
+            gxb_suppressed      <= 1'b1;
             dbg_gxb_bytes_p     <= 24'd0;
             dbg_gxb_word0_p     <= 32'd0;
             dbg_fxe_det_p       <= 1'b0;
@@ -201,12 +206,15 @@ module gp32_top #(
             end
             if (is_bios_dl_now || (wdt_reset_req && bios_loaded_persist)) begin
                 gxb_loaded_persist <= 1'b0;
+                gxb_suppressed     <= 1'b1;
                 dbg_gxb_bytes_p    <= 24'd0;
                 dbg_gxb_word0_p    <= 32'd0;
                 dbg_fxe_det_p      <= 1'b0;
                 dbg_fxe_key_p      <= 16'd0;
                 dbg_fxe_err_p      <= 1'b0;
-            end else if (gxb_loaded || ldr_fxe_err) begin
+            end else if (gxb_dl_rst) begin
+                gxb_suppressed <= 1'b0;
+            end else if (!gxb_suppressed && (gxb_loaded || ldr_fxe_err)) begin
                 if (gxb_loaded) gxb_loaded_persist <= 1'b1;
                 dbg_gxb_bytes_p <= ldr_gxb_bytes;
                 dbg_gxb_word0_p <= ldr_gxb_word0;
@@ -218,7 +226,7 @@ module gp32_top #(
     end
 
     assign bios_loaded_eff   = bios_loaded | bios_loaded_persist;
-    assign gxb_loaded_eff    = (gxb_loaded | gxb_loaded_persist) && !is_bios_dl_now;
+    assign gxb_loaded_eff    = ((gxb_loaded && !gxb_suppressed) | gxb_loaded_persist) && !is_bios_dl_now;
     assign boot_vec_override = cfg_quick_boot && gxb_loaded_eff;
     assign use_bios_rom_eff  = bios_loaded_eff && (!boot_vec_override || cfg_fxe_bios_rom);
 
@@ -569,7 +577,7 @@ module gp32_top #(
     // =========================================================================
     gp32_ioctl_loader u_ioctl_loader (
         .clk_sys        (clk_sys),
-        .rst_sys        (rst_mem | dbg_cold_reset),
+        .rst_sys        (rst_mem | (!COLD_RST_KEEPS_BIOS && dbg_cold_reset)),
         .ioctl_download (ioctl_download),
         .ioctl_index    (ioctl_index),
         .ioctl_wr       (ioctl_wr),
@@ -738,7 +746,7 @@ module gp32_top #(
                 .rst_sys            (rst_mem),
                 .cfg_ram_32mb       (cfg_ram_32mb),
                 .bios_loaded        (use_bios_rom_eff),
-                .cache_flush        (periph_soft_rst | cp15_icache_inv),
+                .cache_flush        (rst_sys | periph_soft_rst | cp15_icache_inv),
                 .cache_flush_mva    (cp15_icache_mva_inv),
                 .cache_flush_mva_lo (cp15_mva_lo),
                 .i_req            (ic_mmu_req),
@@ -765,7 +773,7 @@ module gp32_top #(
                 .rst_sys            (rst_mem),
                 .cfg_ram_32mb       (cfg_ram_32mb),
                 .bios_loaded        (use_bios_rom_eff),
-                .cache_flush        (periph_soft_rst | cp15_dcache_inv),
+                .cache_flush        (rst_sys | periph_soft_rst | cp15_dcache_inv),
                 .cache_flush_mva    (cp15_dcache_mva_inv),
                 .cache_flush_mva_lo (cp15_mva_lo),
                 .d_req            (dc_mmu_req),
@@ -895,7 +903,7 @@ module gp32_top #(
         .rst_sys           (rst_mem),
         .cfg_ram_32mb      (cfg_ram_32mb),
         .bios_loaded       (use_bios_rom_eff),
-        .cache_flush       (dl_soft_rst),
+        .cache_flush       (rst_sys | periph_soft_rst),
         .dl_req            (dl_req),
         .dl_is_bios        (dl_is_bios),
         .dl_addr           (dl_addr),

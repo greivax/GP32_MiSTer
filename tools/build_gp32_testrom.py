@@ -348,7 +348,8 @@ def build_testrom_gxb():
     a.label("do_reboot")
     a.ldr_lit(0, WDT_BASE); a.mov_i(1, 4); a.str_i(1, 0, 0x08)
     a.mov_i(1, 0x21); a.str_i(1, 0, 0x00)
-    a.b("do_reboot")
+    a.label("do_reboot_wait")
+    a.b("do_reboot_wait")
 
     a.emit_pool_with_thumb()
 

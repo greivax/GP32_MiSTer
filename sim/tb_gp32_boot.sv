@@ -608,6 +608,8 @@ module tb_gp32_boot;
         // 7. Verify Debug Menu Controls: Audio Mute, Color Bars, Debug HUD, CPU Pause/Step, Cold Reset
         $display("--- [7] Verifying Debug Menu Controls (Mute, Color Bars, HUD, Pause/Step, Cold Reset) ---");
         wait (u_dut.rst_cpu == 1'b0);
+        // Allow post-reset 1024-cycle I-Cache / 512-cycle D-Cache tag invalidation sweep to complete
+        repeat (1100) @(posedge clk_sys);
 
         // 7a. Audio Mute forces audio_l/audio_r to 0
         @(negedge clk_sys);

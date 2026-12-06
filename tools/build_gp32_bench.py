@@ -500,7 +500,8 @@ def build_gxb():
     a.str_i(1, 0, 0x08)         # WTCNT = 4
     a.mov_i(1, 0x21)            # WDT_EN=1, RST_EN=1
     a.str_i(1, 0, 0x00)
-    a.b("do_reboot")
+    a.label("do_reboot_wait")
+    a.b("do_reboot_wait")
 
     a.emit_pool_with_thumb()
 

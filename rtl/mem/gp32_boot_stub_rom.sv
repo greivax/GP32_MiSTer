@@ -14,7 +14,7 @@ module gp32_boot_stub_rom (
 
     always_ff @(posedge clk_sys) begin
         case (addr)
-            8'h00: rdata <= 32'hE59FF018; // 0x00 Reset -> 0x0C00_0000
+            8'h00: rdata <= 32'hEA000046; // 0x00 Reset -> exec_go (0x120: mask INTC, init IRQ/SVC SP, jump 0x0C00_0000)
             8'h01: rdata <= 32'hE1B0F00E; // 0x04 Undef -> MOVS pc, lr
             8'h02: rdata <= 32'hEA000016; // 0x08 SWI   -> swi_handler
             8'h03: rdata <= 32'hEAFFFFFE; // 0x0C Prefetch Abort -> spin
