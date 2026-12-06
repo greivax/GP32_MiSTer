@@ -80,6 +80,7 @@ module s3c2400_lcd (
     logic [31:0] reg_bluelut;
     logic [31:0] reg_dithmode;
     logic [31:0] reg_tpal;
+    logic [24:0] reg_tpal_active;  // VSYNC-latched TPAL matching real S3C2400X silicon!
     logic [1:0]  reg_lcdintpnd;
     logic [1:0]  reg_lcdsrcpnd;
     logic [1:0]  reg_lcdintmsk;
@@ -320,12 +321,16 @@ module s3c2400_lcd (
             vga_b      <= 8'd0;
             vga_hs     <= 1'b0;
             vga_vs     <= 1'b0;
-            vga_hblank <= 1'b1;
-            vga_vblank <= 1'b1;
+            vga_hblank      <= 1'b1;
+            vga_vblank      <= 1'b1;
+            reg_tpal_active <= 25'd0;
         end else if (ce_pix) begin
             // Stage 0 -> Stage 1
             hx        <= hx_next;
             vy        <= vy_next;
+            if (!reg_envid || ((vy_next == 10'd0) && (hx_next == 10'd0))) begin
+                reg_tpal_active <= reg_tpal[24:0];
+            end
             if ((vy_next == 10'd0) && (hx_next == 10'd0)) begin
                 virt_sub  <= 9'd0;
                 virt_line <= 10'd0;
@@ -351,11 +356,11 @@ module s3c2400_lcd (
             vga_hblank <= s1_hblank;
             vga_vblank <= s1_vblank;
             if (s1_active && reg_envid) begin
-                if (reg_tpal[24]) begin
-                    // S3C2400X TPAL temporary palette solid-color override (24-bit RGB)
-                    vga_r <= reg_tpal[23:16];
-                    vga_g <= reg_tpal[15:8];
-                    vga_b <= reg_tpal[7:0];
+                if (reg_tpal_active[24]) begin
+                    // S3C2400X VSYNC-latched TPAL temporary palette solid-color override (24-bit RGB)
+                    vga_r <= reg_tpal_active[23:16];
+                    vga_g <= reg_tpal_active[15:8];
+                    vga_b <= reg_tpal_active[7:0];
                 end else begin
                     vga_r <= exp_r;
                     vga_g <= exp_g;

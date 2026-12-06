@@ -62,6 +62,7 @@ module sdram #(
         ST_INIT_LMR,
         ST_INIT_LMR_WAIT,
         ST_IDLE,
+        ST_PRE_WAIT,
         ST_REFRESH,
         ST_REFRESH_WAIT,
         ST_ACT_W0,
@@ -69,8 +70,7 @@ module sdram #(
         ST_READ_WAIT,
         ST_READ_LO,
         ST_READ_HI,
-        ST_WRITE_B1,
-        ST_WRITE_WAIT
+        ST_WRITE_B1
     } state_t;
 
     state_t state;
@@ -78,6 +78,12 @@ module sdram #(
     logic [15:0] wait_cnt;
     logic [9:0]  ref_cnt;
     logic        refresh_pending;
+
+    // Open-row page-mode write tracker (JEDEC-compliant: tWR >= 25 ns, tRP >= 25 ns)
+    logic        row_open;
+    logic [1:0]  open_ba;
+    logic [12:0] open_row;
+    logic [3:0]  open_idle_cnt;
 
     // Latched request fields
     logic        lat_we;
@@ -133,6 +139,10 @@ module sdram #(
             lat_ba          <= 2'd0;
             read_word_idx   <= 2'd0;
             read_lo_half    <= 16'd0;
+            row_open        <= 1'b0;
+            open_ba         <= 2'd0;
+            open_row        <= 13'd0;
+            open_idle_cnt   <= 4'd0;
         end else begin
             // Default single-cycle signals (A[12:11]=00 clears MiSTer UDQM/LDQM on all NOP/READ cycles)
             {sdram_ncs, sdram_nras, sdram_ncas, sdram_nwe} <= CMD_NOP;
@@ -219,21 +229,67 @@ module sdram #(
                 end
 
                 ST_IDLE: begin
-                    if (refresh_pending) begin
-                        state <= ST_REFRESH;
+                    if (refresh_pending && !sdram_ready) begin
+                        if (row_open) begin
+                            {sdram_ncs, sdram_nras, sdram_ncas, sdram_nwe} <= CMD_PRECHARGE;
+                            sdram_a  <= 13'b00100_0000_0000; // A10=1 (All banks)
+                            row_open <= 1'b0;
+                            wait_cnt <= 16'd1; // tRP = 25.0 ns (>= 20 ns)
+                            state    <= ST_PRE_WAIT;
+                        end else begin
+                            state <= ST_REFRESH;
+                        end
                     end else if (sdram_req && !sdram_ready) begin
-                        lat_we     <= sdram_we;
-                        lat_be     <= sdram_be;
-                        lat_wdata  <= sdram_wdata;
-                        lat_col_hi <= col_hi_comb;
-                        lat_ba     <= ba_comb;
+                        if (row_open && sdram_we && (ba_comb == open_ba) && (row_comb == open_row)) begin
+                            // Open-row page-mode write hit: skip ACTIVATE & PRECHARGE!
+                            lat_we        <= 1'b1;
+                            lat_be        <= sdram_be;
+                            lat_wdata     <= sdram_wdata;
+                            lat_col_hi    <= col_hi_comb;
+                            lat_ba        <= ba_comb;
+                            open_idle_cnt <= 4'd0;
+                            state         <= ST_RW_CMD;
+                        end else if (row_open) begin
+                            // Close open write row cleanly before READ or different row/bank
+                            {sdram_ncs, sdram_nras, sdram_ncas, sdram_nwe} <= CMD_PRECHARGE;
+                            sdram_a  <= 13'b00100_0000_0000; // A10=1 (All banks)
+                            row_open <= 1'b0;
+                            wait_cnt <= 16'd1; // tRP = 25.0 ns (>= 20 ns)
+                            state    <= ST_PRE_WAIT;
+                        end else begin
+                            lat_we        <= sdram_we;
+                            lat_be        <= sdram_be;
+                            lat_wdata     <= sdram_wdata;
+                            lat_col_hi    <= col_hi_comb;
+                            lat_ba        <= ba_comb;
+                            row_open      <= sdram_we; // Keep row open on writes; reads use Auto-Precharge
+                            open_ba       <= ba_comb;
+                            open_row      <= row_comb;
+                            open_idle_cnt <= 4'd0;
 
-                        {sdram_ncs, sdram_nras, sdram_ncas, sdram_nwe} <= CMD_ACTIVE;
-                        sdram_a  <= row_comb;
-                        sdram_ba <= ba_comb;
-                        // 1 NOP cycle -> tRCD = 2 clk_sys cycles = 25.0 ns (>= 20 ns on -75 SDRAM)
-                        state    <= ST_ACT_W0;
+                            {sdram_ncs, sdram_nras, sdram_ncas, sdram_nwe} <= CMD_ACTIVE;
+                            sdram_a  <= row_comb;
+                            sdram_ba <= ba_comb;
+                            // 1 NOP cycle -> tRCD = 2 clk_sys cycles = 25.0 ns (>= 20 ns on -75 SDRAM)
+                            state    <= ST_ACT_W0;
+                        end
+                    end else if (row_open && !sdram_ready) begin
+                        // Auto-close idle open write row after 12 cycles (keeps tRAS well under spec)
+                        if (open_idle_cnt == 4'd12) begin
+                            {sdram_ncs, sdram_nras, sdram_ncas, sdram_nwe} <= CMD_PRECHARGE;
+                            sdram_a  <= 13'b00100_0000_0000;
+                            row_open <= 1'b0;
+                            wait_cnt <= 16'd1;
+                            state    <= ST_PRE_WAIT;
+                        end else begin
+                            open_idle_cnt <= open_idle_cnt + 4'd1;
+                        end
                     end
+                end
+
+                ST_PRE_WAIT: begin
+                    if (wait_cnt == 16'd0) state <= ST_IDLE;
+                    else wait_cnt <= wait_cnt - 16'd1;
                 end
 
                 ST_REFRESH: begin
@@ -258,23 +314,23 @@ module sdram #(
                         {sdram_ncs, sdram_nras, sdram_ncas, sdram_nwe} <= CMD_WRITE;
                         dq_oe <= 1'b1;
                         if (lat_be[3:2] == 2'b00) begin
-                            // Lower halfword only: single WRITE with Auto-Precharge (A10=1)
-                            sdram_a    <= {~lat_be[1], ~lat_be[0], 1'b1, lat_col_hi, 1'b0};
-                            sdram_dqml <= ~lat_be[0];
-                            sdram_dqmh <= ~lat_be[1];
-                            dq_out     <= lat_wdata[15:0];
-                            wait_cnt   <= 16'd2; // tWR + tRP = 50.0 ns (>= 35 ns)
-                            state      <= ST_WRITE_WAIT;
+                            // Lower halfword only: keep row open (A10=0) for page-mode writes!
+                            sdram_a     <= {~lat_be[1], ~lat_be[0], 1'b0, lat_col_hi, 1'b0};
+                            sdram_dqml  <= ~lat_be[0];
+                            sdram_dqmh  <= ~lat_be[1];
+                            dq_out      <= lat_wdata[15:0];
+                            sdram_ready <= 1'b1;
+                            state       <= ST_IDLE;
                         end else if (lat_be[1:0] == 2'b00) begin
-                            // Upper halfword only: single WRITE with Auto-Precharge (A10=1)
-                            sdram_a    <= {~lat_be[3], ~lat_be[2], 1'b1, lat_col_hi, 1'b1};
-                            sdram_dqml <= ~lat_be[2];
-                            sdram_dqmh <= ~lat_be[3];
-                            dq_out     <= lat_wdata[31:16];
-                            wait_cnt   <= 16'd2; // tWR + tRP = 50.0 ns (>= 35 ns)
-                            state      <= ST_WRITE_WAIT;
+                            // Upper halfword only: keep row open (A10=0) for page-mode writes!
+                            sdram_a     <= {~lat_be[3], ~lat_be[2], 1'b0, lat_col_hi, 1'b1};
+                            sdram_dqml  <= ~lat_be[2];
+                            sdram_dqmh  <= ~lat_be[3];
+                            dq_out      <= lat_wdata[31:16];
+                            sdram_ready <= 1'b1;
+                            state       <= ST_IDLE;
                         end else begin
-                            // 32-bit write: Beat 0 (A10=0 keep row open), Beat 1 next cycle (A10=1)
+                            // 32-bit write: Beat 0 (A10=0 keep row open), Beat 1 next cycle (A10=0)
                             sdram_a    <= {~lat_be[1], ~lat_be[0], 1'b0, lat_col_hi, 1'b0};
                             sdram_dqml <= ~lat_be[0];
                             sdram_dqmh <= ~lat_be[1];
@@ -321,25 +377,17 @@ module sdram #(
                 end
 
                 ST_WRITE_B1: begin
-                    // Beat 1 of 32-bit write in same open row, closing with Auto-Precharge (A10=1)
+                    // Beat 1 of 32-bit write in same open row (A10=0 keep row open!)
+                    // Next cycle in ST_IDLE has sdram_ready=1 (NOP), guaranteeing tWR >= 25 ns before any PRECHARGE!
                     {sdram_ncs, sdram_nras, sdram_ncas, sdram_nwe} <= CMD_WRITE;
-                    sdram_ba   <= lat_ba;
-                    sdram_a    <= {~lat_be[3], ~lat_be[2], 1'b1, lat_col_hi, 1'b1};
-                    sdram_dqml <= ~lat_be[2];
-                    sdram_dqmh <= ~lat_be[3];
-                    dq_oe      <= 1'b1;
-                    dq_out     <= lat_wdata[31:16];
-                    wait_cnt   <= 16'd2; // tWR + tRP = 50.0 ns (>= 35 ns)
-                    state      <= ST_WRITE_WAIT;
-                end
-
-                ST_WRITE_WAIT: begin
-                    if (wait_cnt == 16'd0) begin
-                        sdram_ready <= 1'b1;
-                        state       <= ST_IDLE;
-                    end else begin
-                        wait_cnt <= wait_cnt - 16'd1;
-                    end
+                    sdram_ba    <= lat_ba;
+                    sdram_a     <= {~lat_be[3], ~lat_be[2], 1'b0, lat_col_hi, 1'b1};
+                    sdram_dqml  <= ~lat_be[2];
+                    sdram_dqmh  <= ~lat_be[3];
+                    dq_oe       <= 1'b1;
+                    dq_out      <= lat_wdata[31:16];
+                    sdram_ready <= 1'b1;
+                    state       <= ST_IDLE;
                 end
 
                 default: state <= ST_IDLE;

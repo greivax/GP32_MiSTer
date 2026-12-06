@@ -4,16 +4,17 @@ A cycle-synchronous FPGA core of the **Game Park GP32** handheld console (Samsun
 
 ## Features
 
-- **5-Stage Pipelined ARMv4T CPU (`gp32_arm9` @ 80.00 MHz):**
-  - Clean-room Harvard `IF -> ID -> EX -> MEM -> WB` ARMv4T + Thumb core (`~42–43 MIPS` sustained full-SoC, lockstep-verified against `GBA_MiSTer`'s ARM7TDMI).
-  - Dynamic on-the-fly clock scaling via `MPLLCON` / `CLKSLOW` / `CLKDIVN` (default `Auto (MPLLCON)` keeps 12/40/66 MHz software at native speed while clamping 100–166 MHz software to 80 MHz; `Full 80MHz (Turbo)` override available).
+- **5-Stage Pipelined ARMv4T CPU (`gp32_arm9` @ 80.00 MHz — Verified vs. Real GP32 BLU):**
+  - Clean-room Harvard `IF -> ID -> EX -> MEM -> WB` ARMv4T + Thumb core verified bit-for-bit against both `GBA_MiSTer`'s ARM7TDMI and an original **Game Park GP32 BLU** (`gp32_testrom.fxe`: **`16/16 PASS`**, identical **`ARCH CRC: D6DBD6E6`**).
+  - Exact ARM920T pipeline timing: **0-cycle inline immediate funnel shifter** (`SHF_IMM / ALU_DEP = 100%`), **+1-cycle register-controlled shift** (`2.00 CPI`), **exact 1-cycle load-use interlock** (`1.60 CPI` / `132%`), **Booth `2 + N_bytes` early-terminating DSP multiplier** (`2.80 / 5.20 CPI`, `53%`), **3-cycle speculative taken branch** (`2.00 CPI`), and real ARM920T `LDMIA Rn!, {Rn, ...}` base writeback (`0xBFC16259`).
+  - Dynamic on-the-fly clock scaling via `MPLLCON` / `CLKSLOW` / `CLKDIVN` (default `Auto (MPLLCON)` runs 12/40/66 MHz software at native speed while clamping 100–166 MHz requests to 80.00 MHz; `Full 80MHz (Turbo)` override available).
 - **Full ARM920T Hardware MMU & CP15 (`gp32_arm9_mmu`, `cp15_stub`):**
   - Zero-cycle bypass when `CP15 c1.M == 0`, 1-entry Fast I-uTLB & 4-entry Fast D-uTLB with uniform-AP subpage bypass, 16-entry Section/Large/Tiny CAM + 128-entry 2-way M10K 4 KB Small-Page TLB, and 2-level hardware Page-Table Walker.
   - FCSE PID (`c13`), Domain Access Control (`c3`), subpage `AP`/`S`/`R`, High Exception Vectors (`CP15 c1.V` -> `0xFFFF_0000`), Base-Restored Data Abort & Precise Prefetch Abort (`DFSR`/`IFSR`/`FAR`), Wait-For-Interrupt (`c7, c0, 4`), and fast single-MVA / Set-Way `c7` cache maintenance.
-- **Split 16 KB PIPT I-Cache & D-Cache (`gp32_icache`, `gp32_dcache`):**
-  - 1-cycle hit throughput, 8-entry coalescing posted write FIFO, hardware DMA/CPU snoop invalidation, and `BL=8` 80 MHz SDRAM controller (`sdram.sv`) supporting **8 MB (Stock)** and **32 MB (Mod)** RAM configurations.
+- **Split 16 KB PIPT I-Cache & 32-Byte-Line D-Cache (`gp32_icache`, `gp32_dcache`, `sdram`):**
+  - 1-cycle hit throughput, **32-byte ARM920T D-Cache lines** (`512 x 32 B`, `DC_STRD / DC_SEQ = 93%` vs. real BLU `97%`), 8-entry coalescing posted write FIFO, hardware DMA/CPU snoop invalidation, and `BL=8` 80 MHz SDRAM controller with **open-row page-mode writes** (`STRH_FB = 2.63 C/PX` @ 66 MHz vs. real BLU `2.95 C/PX`), supporting **8 MB (Stock)** and **32 MB (Mod)** RAM plus real S3C2400X01 `0x4000_0000` Bank 0 BIOS ROM aliasing.
 - **S3C2400X TFT LCD Controller (`s3c2400_lcd`):**
-  - 1 / 2 / 4 / 8 / 16 bpp TFT modes, 256-entry RGB5551 palette, `TPAL` 24-bit solid-color override, panning (`OFFSIZE` / `PAGEWIDTH`), exact 320-line virtual `LINECNT`, and hardware 90° CCW landscape / portrait / 270° framebuffer rotation (`320x240` @ 60.0 Hz).
+  - 1 / 2 / 4 / 8 / 16 bpp TFT modes, 256-entry RGB5551 palette, VSYNC-latched `TPAL` 24-bit solid-color override, panning (`OFFSIZE` / `PAGEWIDTH`), exact 320-line virtual `LINECNT`, and hardware 90° CCW landscape / portrait / 270° framebuffer rotation (`320x240` @ 60.0 Hz).
 - **Stereo Audio (`s3c2400_dma`, `s3c2400_iis`):**
   - 4-channel S3C2400X DMA (`CH2 -> IIS` stereo PCM) and `UDA1330ATS` L3 volume DAC receiver with exact 1 dB logarithmic attenuation LUT (`0..60 dB` + mute).
 - **Full SmartMedia NAND Controller (`gp32_smc`):**
@@ -32,7 +33,7 @@ A cycle-synchronous FPGA core of the **Game Park GP32** handheld console (Samsun
 
 ## Installation & Usage on MiSTer
 
-1. Copy the compiled core bitstream from [`releases/`](releases/) (e.g., `releases/GP32_20261205.rbf`) or GitHub Releases to `/media/fat/_Console/` on your MiSTer SD card.
+1. Copy the compiled core bitstream from [`releases/`](releases/) (e.g., `releases/GP32_20261206.rbf`) or GitHub Releases to `/media/fat/_Console/` on your MiSTer SD card.
 2. *(Optional, required for full BIOS boot and `.smc` cards)* Place a 512 KB GP32 BIOS dump (e.g., official European `1.5.7`, `1.6.6`, EuroFW, Slubman, or PacRom) at:
    ```text
    /media/fat/games/GP32/boot0.rom
@@ -62,11 +63,29 @@ Additional button swaps (`A/B`, `L/R`, `Select/Start`) and `Select` combos (`L+R
 
 ---
 
-## Known Limitations / Stubbed Peripherals
+## Remaining Hardware Gaps & DE10-Nano Constraints
 
-- **Stubbed:** UART0/1 (Chatboard), USB Host/Device (PC-Link), I²C (`0x1540_0000`), SPI, MMC, RF Link multiplayer, and STN LCD modes.
-- **Audio:** Playback (TX) only; microphone/line-in recording is not implemented.
-- **CPU Speed Ceiling (> 80 MHz Overclocking):** Dynamic on-the-fly CPU scaling via `MPLLCON`/`CLKSLOW`/`CLKDIVN` is active by default (`Auto (MPLLCON)`): any speed up to **80.00 MHz** (12, 40, 66 MHz, etc.) runs at its exact requested clock, while software requesting **> 80 MHz** (100, 133, 166 MHz) is capped at the **80.00 MHz** master clock ceiling (`HCLK`/`PCLK`/timers/audio still run at exact real-time). Thanks to the 1-cycle split 16 KB caches and 8-entry coalescing write FIFO, 80 MHz delivers ~42–43 MIPS full-SoC (comparable to ~100–120+ MHz real hardware on typical workloads).
+`GP32_MiSTer` achieves **`16/16 PASS`** and an identical **`ARCH CRC: D6DBD6E6`** against an original Game Park GP32 BLU on [`tools/gp32_testrom.fxe`](tools/README.md), and cycle-for-cycle CPI parity (`1.20 / 2.00 / 1.60 / 2.80 / 5.20 / 1.66`) at `40 MHz 1:1:2`. The remaining differences below stem from physical **DE10-Nano / Cyclone V (`5CSEBA6U23I7`)** architectural limits or external GP32 hardware accessories:
+
+| Gap | Real GP32 (S3C2400X01 ASIC) | `GP32_MiSTer` (DE10-Nano Cyclone V) | Why It Is Difficult or Impossible on DE10-Nano |
+|---|---|---|---|
+| **> 80 MHz Overclocking (`100–166 MHz`)** | 0.18 µm hardwired ARM920T ASIC can overclock up to `133–166 MHz` (`1:2:4` bus). | Exact native clock up to **80.00 MHz** (`12 / 40 / 66 MHz`); requests `> 80 MHz` clamp `ce_cpu` to `80.00 MHz` while keeping `HCLK`/`PCLK`/timers/audio real-time. | A full 5-stage ARMv4T CPU with 0-cycle inline funnel shift, 1-cycle load-use forwarding, zero-cycle parallel D-uTLB, and 1-cycle M10K caches sits right at Cyclone V `-I7` LUT/routing Fmax (`80.50 MHz`). Reaching 133+ MHz would require adding extra pipeline stages (breaking exact ARM920T hazard/branch CPI) or removing the MMU/caches. |
+| **Write-Back D-Cache & 32-Bit SDRAM Wait-States** | 64-way set-associative CAM Write-Back D-Cache + 16-word Write Buffer + dedicated 32-bit SDRAM bus (`STR_RAM = 3.04 C/WD`, `DC_STRD = 60.66 C/MS`). | Direct-mapped 32B-line Write-Through PIPT D-Cache + 8-entry coalescing posted write FIFO + 16-bit open-row SDRAM (`STR_RAM = 5.12 C/WD`, `STRH_FB = 2.63 C/PX`, `DC_STRD = 33.25 C/MS`, `93%` stride ratio). | Cyclone V M10K BRAM cannot build a 64-way single-cycle CAM without exhausting ALMs/Fmax, and MiSTer's SDRAM add-on is a single **16-bit** chip shared with the 16bpp LCD DMA fetcher (`BWSCON`/`BANKCON` timings are ignored). Full write-back dirty-line eviction would also add stall/coherency complexity with DMA/LCD on a single shared SDRAM port. |
+| **Dynamic TFT Refresh Rate & Portrait Scan Axis** | Native `240x320` portrait TFT panel driven directly by `CLKVAL` (`~60–99 Hz` depending on BIOS/game); `LINECNT` advances across portrait columns (horizontal axis). | Fixed `320x240 @ 60.0 Hz` landscape HDMI (`ce_pix = 6.667 MHz`) via 153.6 KB M10K rotation buffer with virtual 320-line `LINECNT` and VSYNC-latched `TPAL`. | Standard HDMI displays and MiSTer's `video_mixer` cannot reliably lock to arbitrary mid-runtime `CLKVAL` refresh rates (e.g., `98.9 Hz`) or portrait scanlines without dropping video sync. |
+| **Non-Integer Clock Ratios (`66 MHz` NCO Jitter)** | Analog `MPLL` generates exact arbitrary `FCLK` frequencies (e.g., `66.000 MHz`). | Single synchronous `80.000 MHz` clock domain with fractional NCO `ce_cpu`/`ce_hclk`/`ce_pclk` enables. | Runtime Cyclone V PLL reconfiguration loses lock and cannot safely share a synchronous clock domain with SDRAM/HDMI/HPS. Exact divisors (`40 MHz = 80/2`) are cycle-for-cycle identical; fractional ratios (`66 MHz`) exhibit ~1–1.5% NCO quantization delta. |
+| **SmartMedia Real-Time NAND Timing** | NAND Flash wired directly to S3C2400X GPIO pins with microsecond `RnB` busy windows. | `.smc` images served from Linux HPS SD card over `hps_io` (millisecond latency), hidden via `smc_busy` bus deferral on `PDDAT`/`PBDAT`. | DE10-Nano has no physical SmartMedia slot; HPS SD I/O latency is non-deterministic and ~1000× slower than raw NAND, so bus deferral is required to prevent BIOS `RnB` timeouts. |
+| **External Accessories & Unused SoC Blocks** | UART0/1 (Chatboard), USB Host/Device (PC-Link), RF Link multiplayer, I²C EEPROM, in-core NOR Flash writes, SPI/MMC, STN LCD dithering, IIS audio recording (RX). | Stubbed or playback-only (TX IIS audio, TFT LCD modes). | Either rely on external GP32 hardware accessories/PC host software absent on MiSTer or are unused by GP32 games. |
+
+---
+
+## Diagnostic & Benchmark ROMs (`tools/`)
+
+This repository includes two hardware-verified GP32 diagnostic ROMs built with pure Python (no external ARM toolchain required) that run on both real GP32 consoles and `GP32_MiSTer`:
+
+- **`tools/gp32_bench.fxe`** — 16-test CPU/cache/SDRAM/LCD micro-benchmark suite (`40 MHz` / `66 MHz` / `132 MHz` / `BIOS ORIG`).
+- **`tools/gp32_testrom.fxe`** — 16-test deterministic ARM920T + S3C2400X01 accuracy & timing ROM (`16/16 PASS`, `ARCH CRC: D6DBD6E6` on both real GP32 BLU and `GP32_MiSTer`).
+
+See [`tools/README.md`](tools/README.md) for full documentation, controls, real-hardware comparison tables, and rebuild instructions.
 
 ---
 
@@ -82,8 +101,8 @@ quartus_sh --flow compile GP32
 The generated bitstream is written to `output_files/GP32.rbf`.
 
 - **Target Device:** `5CSEBA6U23I7` (DE10-Nano)
-- **Timing:** `clk_sys = 80.000 MHz` (`TNS = 0.000` across all clocks, `Fmax ~83.8 MHz`)
-- **Resources:** ~61% ALMs (`25.7k / 41.9k`), ~50% M10K (`274 / 553`), ~35% DSP (`39 / 112`)
+- **Timing:** `clk_sys = 80.000 MHz` (`TNS = 0.000` across all 7 clocks, `Fmax = 80.50 MHz`, Setup `+0.077 ns`, Hold `+0.241 ns`)
+- **Resources:** 61% ALMs (`25,606 / 41,910`), 49% M10K (`269 / 553`), 35% DSP (`39 / 112`)
 
 ### Self-Checking Simulation Suite (`sim/`)
 Requires Icarus Verilog (`iverilog` / `vvp`) and GHDL (for synthesizing the legacy `gba_cpu.vhd` oracle to `sim/build/gba_cpu_sim.v`):

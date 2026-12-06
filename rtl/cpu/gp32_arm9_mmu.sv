@@ -334,9 +334,9 @@ module gp32_arm9_mmu (
     logic        i_fault_same_pc;
 
     // Main TLB scan Stage-1 comb + Stage-2 registered pipeline outputs (breaks 16-way CAM->DACR path!)
-    logic [31:0]  scan_mva;
-    logic [31:0]  chk_mva;
-    logic [TLB_N-1:0] tlb_hit_vec;
+    (* maxfan = 16 *) logic [31:0]      scan_mva;
+    logic [31:0]                        chk_mva;
+    (* maxfan = 16 *) logic [TLB_N-1:0] tlb_hit_vec;
     logic         scan_hit;
     logic [31:10] scan_pa;
     logic [1:0]   scan_sz;
@@ -780,7 +780,7 @@ module gp32_arm9_mmu (
 
             case (state)
                 MMU_IDLE: begin
-                    if (d_miss_now) begin
+                    if (d_miss_now || d_pend_valid) begin
                         state <= MMU_D_SCAN;
                     end else if (i_fast_miss) begin
                         ilat_mva  <= i_mva_live;
@@ -844,7 +844,7 @@ module gp32_arm9_mmu (
                 end
 
                 MMU_I_SCAN: begin
-                    if (d_miss_now || d_pend_valid) begin
+                    if (d_pend_valid) begin
                         state <= MMU_D_SCAN;
                     end else if (!i_fault_same_pc) begin
                         state <= MMU_I_RESYNC;
@@ -863,7 +863,7 @@ module gp32_arm9_mmu (
                 end
 
                 MMU_I_CHECK: begin
-                    if (d_miss_now || d_pend_valid) begin
+                    if (d_pend_valid) begin
                         state <= MMU_D_SCAN;
                     end else if (!i_fault_same_pc) begin
                         state <= MMU_I_RESYNC;
@@ -892,7 +892,7 @@ module gp32_arm9_mmu (
                 end
 
                 MMU_WALK_WAIT: begin
-                    if (!walk_is_d && (d_miss_now || d_pend_valid)) begin
+                    if (!walk_is_d && d_pend_valid) begin
                         state <= MMU_D_SCAN;
                     end else if (!walk_is_d && !i_fault_same_pc) begin
                         state <= MMU_I_RESYNC;
@@ -915,7 +915,7 @@ module gp32_arm9_mmu (
                                     fault_far_we   <= 1'b1;
                                     fault_far_val  <= walk_mva;
                                     state          <= MMU_D_FAULT;
-                                end else if (d_miss_now || d_pend_valid) begin
+                                end else if (d_pend_valid) begin
                                     state <= MMU_D_SCAN;
                                 end else if (!i_fault_same_pc) begin
                                     state <= MMU_I_RESYNC;
@@ -962,7 +962,7 @@ module gp32_arm9_mmu (
                                         iu_all_sub <= 1'b1;
                                         iu_priv    <= walk_priv;
                                         ilat_pa    <= {walk_bus_rdata[31:20], walk_mva[19:0]};
-                                        if (d_miss_now || d_pend_valid)  state <= MMU_D_SCAN;
+                                        if (d_pend_valid)                state <= MMU_D_SCAN;
                                         else if (!i_fault_same_pc)       state <= MMU_I_RESYNC;
                                         else                             state <= MMU_I_RELAUNCH;
                                     end
@@ -974,7 +974,7 @@ module gp32_arm9_mmu (
                                         fault_far_we   <= 1'b1;
                                         fault_far_val  <= walk_mva;
                                         state          <= MMU_D_FAULT;
-                                    end else if (d_miss_now || d_pend_valid) begin
+                                    end else if (d_pend_valid) begin
                                         state <= MMU_D_SCAN;
                                     end else if (!i_fault_same_pc) begin
                                         state <= MMU_I_RESYNC;
@@ -986,16 +986,16 @@ module gp32_arm9_mmu (
                             2'b01: begin
                                 // Coarse L2 Page Table
                                 walk_is_fine <= 1'b0;
-                                if (!walk_is_d && (d_miss_now || d_pend_valid)) state <= MMU_D_SCAN;
-                                else if (!walk_is_d && !i_fault_same_pc)        state <= MMU_I_RESYNC;
-                                else                                            state <= MMU_WALK_L2;
+                                if (!walk_is_d && d_pend_valid)          state <= MMU_D_SCAN;
+                                else if (!walk_is_d && !i_fault_same_pc) state <= MMU_I_RESYNC;
+                                else                                     state <= MMU_WALK_L2;
                             end
                             2'b11: begin
                                 // Fine L2 Page Table
                                 walk_is_fine <= 1'b1;
-                                if (!walk_is_d && (d_miss_now || d_pend_valid)) state <= MMU_D_SCAN;
-                                else if (!walk_is_d && !i_fault_same_pc)        state <= MMU_I_RESYNC;
-                                else                                            state <= MMU_WALK_L2;
+                                if (!walk_is_d && d_pend_valid)          state <= MMU_D_SCAN;
+                                else if (!walk_is_d && !i_fault_same_pc) state <= MMU_I_RESYNC;
+                                else                                     state <= MMU_WALK_L2;
                             end
                         endcase
                     end
@@ -1012,7 +1012,7 @@ module gp32_arm9_mmu (
                                 fault_far_we   <= 1'b1;
                                 fault_far_val  <= walk_mva;
                                 state          <= MMU_D_FAULT;
-                            end else if (d_miss_now || d_pend_valid) begin
+                            end else if (d_pend_valid) begin
                                 state <= MMU_D_SCAN;
                             end else if (!i_fault_same_pc) begin
                                 state <= MMU_I_RESYNC;
@@ -1064,7 +1064,7 @@ module gp32_arm9_mmu (
                                     iu_all_sub <= (w_l2_sz == SZ_TINY_1K) || ap8_uniform(w_l2_ap8);
                                     iu_priv    <= walk_priv;
                                     ilat_pa    <= build_pa(walk_mva[19:0], w_l2_pa, w_l2_sz);
-                                    if (d_miss_now || d_pend_valid)  state <= MMU_D_SCAN;
+                                    if (d_pend_valid)                state <= MMU_D_SCAN;
                                     else if (!i_fault_same_pc)       state <= MMU_I_RESYNC;
                                     else                             state <= MMU_I_RELAUNCH;
                                 end
@@ -1076,7 +1076,7 @@ module gp32_arm9_mmu (
                                     fault_far_we   <= 1'b1;
                                     fault_far_val  <= walk_mva;
                                     state          <= MMU_D_FAULT;
-                                end else if (d_miss_now || d_pend_valid) begin
+                                end else if (d_pend_valid) begin
                                     state <= MMU_D_SCAN;
                                 end else if (!i_fault_same_pc) begin
                                     state <= MMU_I_RESYNC;
@@ -1111,7 +1111,7 @@ module gp32_arm9_mmu (
                 end
 
                 MMU_I_RELAUNCH: begin
-                    if (d_miss_now || d_pend_valid) begin
+                    if (d_pend_valid) begin
                         state <= MMU_D_SCAN;
                     end else if (ic_ready) begin
                         state <= MMU_IDLE;
@@ -1119,7 +1119,7 @@ module gp32_arm9_mmu (
                 end
 
                 MMU_I_RESYNC: begin
-                    if (d_miss_now || d_pend_valid) begin
+                    if (d_pend_valid) begin
                         state <= MMU_D_SCAN;
                     end else if (!cp15_mmu_en || !if_fetched_in) begin
                         state <= MMU_IDLE;
@@ -1137,7 +1137,7 @@ module gp32_arm9_mmu (
                         if (i_fault_abort_r) begin
                             state <= MMU_IDLE;
                         end
-                    end else if (d_miss_now || d_pend_valid) begin
+                    end else if (d_pend_valid) begin
                         state <= MMU_D_SCAN;
                     end else if (!i_fault_same_pc) begin
                         state <= MMU_I_RESYNC;

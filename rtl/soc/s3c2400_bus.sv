@@ -4,7 +4,9 @@
 // sit directly on the CPU Harvard ports for 1-cycle hit throughput and 100 MHz timing closure.
 `timescale 1ns/1ps
 
-module s3c2400_bus (
+module s3c2400_bus #(
+    parameter bit ENABLE_IRAM_4000 = 1'b1 // 0 = Real S3C2400X01 (0x4000_0000 aliases Bank 0 BIOS ROM); 1 = Legacy sim mailbox
+) (
     input  logic        clk_sys,
     input  logic        rst_sys,
     input  logic        cfg_ram_32mb,
@@ -319,10 +321,11 @@ module s3c2400_bus (
         end
 
         // Address decode for Masters 1..4
-        is_bios_rom = (m_addr[31:19] == 13'h0000);
+        // Real S3C2400X01 (verified on GP32 BLU): 0x4000_0000 aliases Bank 0 BIOS ROM (no S3C2410 SRAM!)
+        is_bios_rom = (m_addr[31:19] == 13'h0000) || (!ENABLE_IRAM_4000 && (m_addr[31:19] == 13'h0800));
         is_smc      = (m_addr[31:16] == 16'h0200);
         is_sdram    = (m_addr[31:25] == 7'b0000_110); // 0x0C00_0000 - 0x0DFF_FFFF
-        is_iram     = (m_addr[31:12] == 20'h4000_0);  // 0x4000_0000 - 0x4000_0FFF
+        is_iram     = ENABLE_IRAM_4000 && (m_addr[31:12] == 20'h4000_0);  // 0x4000_0000 - 0x4000_0FFF (sim only)
 
         if (is_bios_rom) begin
             dec_sdram_word = cfg_ram_32mb ? {7'b100_0000, m_addr[18:2]} : {7'b001_0000, m_addr[18:2]};

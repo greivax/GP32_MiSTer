@@ -228,17 +228,27 @@ module gp32_arm9 (
     logic        id_ex_imm_rot_zero;
     logic [1:0]  id_ex_sh_type;
     logic        id_ex_sh_by_reg;
-    logic [4:0]  id_ex_sh_amt;
+    logic        id_ex_has_imm_shift;
+    logic [3:0]  id_ex_funnel_amt_lo;
+    logic [1:0]  id_ex_funnel_sel_a;
+    logic [1:0]  id_ex_funnel_sel_b;
+    logic [1:0]  id_ex_funnel_sel_c;
+    logic        id_ex_funnel_rrx;
+    logic [4:0]  id_ex_funnel_c_idx;
+    logic        id_ex_funnel_c_keep;
+    logic        id_ex_alu_inv_a;
+    logic        id_ex_alu_inv_b;
+    logic [1:0]  id_ex_alu_cin_sel;
+    logic        id_ex_alu_is_arith;
+    logic        id_ex_is_branch;
+    // Pre-registered 1-bit PID match FFs for Rn/Rm/Rs (MEM/WB non-loads pre-bypassed in ID -> zero PID compares in EX!)
+    logic id_ex_rn_eq_em_rd, id_ex_rn_eq_em_w1, id_ex_rn_eq_mw_ld;
+    logic id_ex_rm_eq_em_rd, id_ex_rm_eq_em_w1, id_ex_rm_eq_mw_ld;
+    logic id_ex_rs_eq_em_rd, id_ex_rs_eq_em_w1, id_ex_rs_eq_mw_ld;
 
     logic [31:0] id_ex_rn_val;
     logic [31:0] id_ex_rm_val;
     logic [31:0] id_ex_rs_val;
-    logic [4:0]  id_ex_rn_pid;
-    logic [4:0]  id_ex_rm_pid;
-    logic [4:0]  id_ex_rs_pid;
-    logic        id_ex_rn_is_pc;
-    logic        id_ex_rm_is_pc;
-    logic        id_ex_rs_is_pc;
     logic        id_ex_use_uop_base; // Use uop_base_r captured on uop 0 (LDM/STM/SWP)
     logic        id_ex_use_uop_aux;  // Use uop_aux_r captured on uop 0 (SWP Rm)
 
@@ -271,6 +281,7 @@ module gp32_arm9 (
     logic [3:0]  id_ex_psr_mask;
     logic        id_ex_br_link;
     logic        id_ex_th_bl_pre;
+    logic [31:0] id_ex_br_target;   // Precomputed B/BL target FF in ID->EX for exact 3-cycle ARM920T branch!
 
     logic        id_ex_cp15_wr;
     logic [3:0]  id_ex_cp15_crn;
@@ -295,11 +306,13 @@ module gp32_arm9 (
     logic [31:0] ex_mem_mem_addr;
     logic [31:0] ex_mem_mem_wdata;
     logic        ex_mem_rd_we;
+    (* maxfan = 16 *) logic ex_mem_rd_noldr;  // Pre-registered ex_mem_valid && ex_mem_rd_we && !load
     logic [3:0]  ex_mem_rd_idx;
     logic [4:0]  ex_mem_rd_pid;
     logic        ex_mem_rd_user;
     logic [31:0] ex_mem_rd_val;
     logic        ex_mem_w1_en;
+    (* maxfan = 16 *) logic ex_mem_w1_v;      // Pre-registered ex_mem_valid && ex_mem_w1_en
     logic [3:0]  ex_mem_w1_idx;
     logic [4:0]  ex_mem_w1_pid;
     logic [31:0] ex_mem_w1_val;
@@ -321,12 +334,10 @@ module gp32_arm9 (
     logic [1:0]  mem_wb_addr_lo;
     logic        mem_wb_rd_we;
     logic [3:0]  mem_wb_rd_idx;
-    logic [4:0]  mem_wb_rd_pid;
     logic        mem_wb_rd_user;
     logic [31:0] mem_wb_rd_val;
     logic        mem_wb_w1_en;
     logic [3:0]  mem_wb_w1_idx;
-    logic [4:0]  mem_wb_w1_pid;
     logic [31:0] mem_wb_w1_val;
     logic        mem_wb_loads_pc;
     logic        mem_wb_spsr_restore;
@@ -344,16 +355,22 @@ module gp32_arm9 (
     logic [31:0] mul_res_lo, mul_res_hi;
     logic        mul_flag_n, mul_flag_z;
 
-    logic        ex_needs_shift;    // 1 = EX instruction requires non-zero barrel shift
-    logic        sh_done;           // 1 = sh_out_r/sh_carry_r latched on previous cycle
-    logic        sh_busy;           // 1 = EX stalling 1 cycle to register barrel shifter output
+    logic        ex_needs_shift;    // 1 = EX instruction requires register-controlled barrel shift (+1 cyc)
+    logic        sh_latched;        // 1 = sh_out_r/sh_carry_r captured on Cycle 0
+    logic        sh_done;           // 1 = 1 ce_cpu shift cycle elapsed -> ready to retire
+    logic        sh_busy;           // 1 = EX stalling for register-controlled barrel shift
     logic [31:0] sh_out_r;
     logic        sh_carry_r;
     logic        ex_stall;          // mul_busy || sh_busy
 
-    logic        load_use_hazard;   // ID source depends on LDR in EX or MEM
+    logic        load_use_hazard;   // ID source depends on LDR in EX (exact 1-cycle ARM920T interlock!)
+    logic        ld_use_hold;       // Holds ID 1 ce_cpu when load_use_hazard fired on ce_cpu==0
+    logic [1:0]  br_hold_cnt;       // Exact 3-ce_cpu taken branch pacing counter (2 bubbles)
     logic        pc_load_wait;      // LDR pc / POP {pc} in EX, MEM, or WB
     logic        ex_flush;          // Branch / MSR-mode / SWI / UND / BX / MOV pc in EX
+    logic        ex_br_fast_flush;  // 1 = CLS_BRANCH taken in EX (precomputed FF target -> 0 ALU delay)
+    logic        ex_br_spec_accept; // 1 = speculative CLS_BRANCH target presented on i_addr (zero cpsr path!)
+    logic        ex_br_fast_accept; // 1 = ex_br_fast_flush accepted immediately by M10K I-Cache on Cycle 0
     logic [31:0] ex_flush_pc;
     logic        ex_flush_thumb;
     logic        ex_uop_abort;      // Conditional LDM/STM/SWP failed cond on uop 0
@@ -368,8 +385,9 @@ module gp32_arm9 (
     logic        irq_take;          // Precise IRQ/FIQ taken at ID boundary
     logic        fiq_take;
 
+    logic        cpu_is_priv_r;     // Registered (cpsr[4:0] != MODE_USR) -> cuts 0.8 ns off u_mmu -> u_dcache!
     assign vec_base          = cp15_high_vec ? 32'hFFFF_0000 : 32'h0000_0000;
-    assign cpu_is_priv       = (cpsr[4:0] != MODE_USR);
+    assign cpu_is_priv       = cpu_is_priv_r;
     assign if_fetched_out    = if_fetched;
     assign if_pc_out         = {if_pc[31:2], 2'b00};
     assign if_skid_valid_out = if_skid_valid;
@@ -377,18 +395,19 @@ module gp32_arm9 (
     // =========================================================================
     // Register File Instance
     // =========================================================================
-    logic [3:0]  rf_ra_idx, rf_rb_idx, rf_rc_idx;
+    logic [3:0]  rf_ra_idx, rf_rb_idx;
+    (* maxfan = 16 *) logic [3:0] rf_rc_idx;
     logic        rf_ra_user, rf_rb_user, rf_rc_user;
     logic [31:0] rf_ra_data, rf_rb_data, rf_rc_data;
     logic [31:0] rf_spsr_rdata;
 
-    logic        wb_w0_en;
+    (* maxfan = 32 *) logic wb_w0_en;
     logic [3:0]  wb_w0_idx;
     logic [4:0]  wb_w0_mode;
     logic        wb_w0_user;
     logic [31:0] wb_w0_data;
 
-    logic        wb_w1_en;
+    (* maxfan = 32 *) logic wb_w1_en;
     logic [3:0]  wb_w1_idx;
     logic [4:0]  wb_w1_mode;
     logic [31:0] wb_w1_data;
@@ -449,13 +468,19 @@ module gp32_arm9 (
     logic        if_th_bl_prefix;
     logic        if_th_bl_suffix;
     logic        if_th_is_undef;
+    logic [15:0] if_th_ldm_mask;
 
     assign if_src_word     = if_skid_valid ? if_skid_word     : i_rdata;
     assign if_src_pc       = if_skid_valid ? if_skid_pc       : if_pc;
     assign if_src_thumb    = if_skid_valid ? if_skid_thumb    : if_thumb;
     assign if_src_pabt     = if_skid_valid ? if_skid_pabt     : i_abort;
     assign if_src_pabt_fsr = if_skid_valid ? if_skid_pabt_fsr : i_abort_fsr;
-    assign if_th_half   = if_src_pc[1]  ? if_src_word[31:16] : if_src_word[15:0];
+    assign if_th_half      = if_src_pc[1]  ? if_src_word[31:16] : if_src_word[15:0];
+    // Direct Thumb PUSH/POP (1011_L_10_R_rlist8) & LDMIA/STMIA (1100_L_Rb_rlist8) reglist mask:
+    // bypasses u_thumb_exp completely -> cuts ~3.5 ns off IF->ID lowest_set16 critical path!
+    assign if_th_ldm_mask  = (!if_th_half[14])
+                           ? {if_th_half[11] & if_th_half[8], (~if_th_half[11]) & if_th_half[8], 6'b000000, if_th_half[7:0]}
+                           : {8'b00000000, if_th_half[7:0]};
 
     gp32_arm9_thumb u_thumb_exp (
         .th_instr     (if_th_half),
@@ -678,10 +703,10 @@ module gp32_arm9 (
         end else if (if_id_pabt) begin
             dec_cls  = CLS_PABT;
             dec_cond = 4'hE;
-        end else if (if_id_thumb && if_id_th_is_undef) begin
+        end else if (if_id_th_is_undef) begin
             dec_cls  = CLS_UND;
             dec_cond = 4'hE;
-        end else if (if_id_thumb && if_id_th_bl_prefix) begin
+        end else if (if_id_th_bl_prefix) begin
             // Thumb BL H=0: LR = (PC+4) + (sext(imm11) << 12)
             dec_cls       = CLS_ALU;
             dec_cond      = 4'hE;
@@ -693,7 +718,7 @@ module gp32_arm9 (
             dec_use_imm   = 1'b1;
             dec_imm32     = if_id_instr;
             dec_th_bl_pre = 1'b1;
-        end else if (if_id_thumb && if_id_th_bl_suffix) begin
+        end else if (if_id_th_bl_suffix) begin
             // Thumb BL H=1: target = LR + (imm11 << 1), LR = (PC+2) | 1
             dec_cls     = CLS_TBLH;
             dec_cond    = 4'hE;
@@ -890,6 +915,7 @@ module gp32_arm9 (
                     dec_rn_used = 1'b1;
                     dec_rd      = ldm_cur_reg;
                     dec_rs      = ldm_cur_reg; // Store data on RC port (independent of empty reglist!)
+                    dec_rs_used = ~ldm_l;      // Independent of 16-bit empty-reglist Equal0 -> cuts 2 ns off load_use_hazard!
                     rf_rc_user  = (~ldm_l) && ldm_u_bank;
 
                     if (dec_instr[15:0] == 16'd0) begin
@@ -900,7 +926,6 @@ module gp32_arm9 (
                         dec_use_wb_off  = 1'b1;
                     end else begin
                         dec_cls          = insn_cls_t'(ldm_l ? CLS_LDR : CLS_STR);
-                        dec_rs_used      = ~ldm_l;
                         dec_rd_we        = ldm_l && (ldm_cur_reg != 4'd15);
                         dec_rd_user      = ldm_l && ldm_u_bank;
                         dec_loads_pc     = ldm_l && (ldm_cur_reg == 4'd15);
@@ -969,6 +994,27 @@ module gp32_arm9 (
         end
 
         // Drive Register File read port indices
+        // Fast 2-LUT dec_rs & rf_rc_user (completely decoupled from 24-bit BX Equal0 / pabt / undef / BL!)
+        if (uop_active) begin
+            dec_rs     = (uop_kind == 2'd0) ? ldm_cur_reg : if_id_instr[11:8];
+            rf_rc_user = (uop_kind == 2'd0) && !uop_is_load && uop_user_bank;
+        end else begin
+            rf_rc_user = (if_id_instr[27:25] == 3'b100) && !if_id_instr[20] && if_id_instr[22];
+            case (if_id_instr[27:25])
+                3'b000: begin
+                    if ((if_id_instr[7:4] == 4'b1001) && if_id_instr[24]) begin
+                        dec_rs = if_id_instr[3:0];   // SWP Rm
+                    end else if (if_id_instr[7] && if_id_instr[4] && (if_id_instr[6:5] != 2'b00)) begin
+                        dec_rs = if_id_instr[15:12]; // STRH Rd
+                    end else begin
+                        dec_rs = if_id_instr[11:8];  // MUL / ALU reg-shift Rs
+                    end
+                end
+                3'b100:  dec_rs = if_id_ldm_first;   // STM first reg
+                default: dec_rs = if_id_instr[15:12];// STR / MCR Rd
+            endcase
+        end
+
         rf_ra_idx = dec_rn;
         rf_rb_idx = dec_rm;
         rf_rc_idx = dec_rs;
@@ -984,37 +1030,215 @@ module gp32_arm9 (
         end
     end
 
-    // Physical IDs of ID stage sources & destinations
+    // Physical IDs of ID stage sources & destinations + Pre-decoded 3-LUT Funnel/ALU Controls
     logic [4:0] dec_rn_pid, dec_rm_pid, dec_rs_pid, dec_rd_pid, dec_wb_base_pid, dec_mul_rdhi_pid;
+    logic       dec_has_imm_shift;
+    logic [4:0] dec_lsl_amt;
+    logic [3:0] dec_funnel_amt_lo;
+    logic [1:0] dec_funnel_sel_a;
+    logic [1:0] dec_funnel_sel_b;
+    logic [1:0] dec_funnel_sel_c;
+    logic       dec_funnel_rrx;
+    logic [4:0] dec_funnel_c_idx;
+    logic       dec_funnel_c_keep;
+    alu_op_t    dec_eff_alu_op;
+    logic       dec_alu_inv_a;
+    logic       dec_alu_inv_b;
+    logic [1:0] dec_alu_cin_sel;
+    logic       dec_alu_is_arith;
+    logic [4:0] id_ex_next_w1_pid;
+
     always_comb begin
-        dec_rn_pid       = calc_pid(dec_rn,       cpsr[4:0], rf_ra_user);
-        dec_rm_pid       = calc_pid(dec_rm,       cpsr[4:0], rf_rb_user);
-        dec_rs_pid       = calc_pid(dec_rs,       cpsr[4:0], rf_rc_user);
-        dec_rd_pid       = calc_pid(dec_rd,       cpsr[4:0], dec_rd_user);
-        dec_wb_base_pid  = calc_pid(dec_rn,       cpsr[4:0], 1'b0);
-        dec_mul_rdhi_pid = calc_pid(dec_mul_rdhi, cpsr[4:0], 1'b0);
+        // dec_rm is always if_id_instr[3:0] (and rf_rb_user is always 0) -> zero decode delay before calc_pid!
+        dec_rn_pid        = calc_pid(dec_rn,           cpsr[4:0], rf_ra_user);
+        dec_rm_pid        = calc_pid(if_id_instr[3:0], cpsr[4:0], 1'b0);
+        dec_rs_pid        = calc_pid(dec_rs,           cpsr[4:0], rf_rc_user);
+        dec_rd_pid        = calc_pid(dec_rd,       cpsr[4:0], dec_rd_user);
+        dec_wb_base_pid   = calc_pid(dec_rn,       cpsr[4:0], 1'b0);
+        dec_mul_rdhi_pid  = calc_pid(dec_mul_rdhi, cpsr[4:0], 1'b0);
+        id_ex_next_w1_pid = ((id_ex_cls == CLS_MUL) && id_ex_mul_long) ? id_ex_mul_rdhi_pid : id_ex_wb_base_pid;
+
+        dec_has_imm_shift = !dec_use_imm && !dec_sh_by_reg && ((dec_sh_amt != 5'd0) || (dec_sh_type != 2'b00));
+        dec_lsl_amt       = 5'd0 - dec_sh_amt;
+        dec_funnel_amt_lo = 4'd0;
+        dec_funnel_sel_a  = 2'b10;
+        dec_funnel_sel_b  = 2'b10;
+        dec_funnel_sel_c  = 2'b00;
+        dec_funnel_rrx    = 1'b0;
+        dec_funnel_c_idx  = 5'd0;
+        dec_funnel_c_keep = 1'b1;
+
+        case (dec_sh_type)
+            2'b00: begin // LSL #n
+                if (dec_sh_amt == 5'd0) begin
+                    dec_funnel_amt_lo = 4'd0;
+                    dec_funnel_sel_a  = 2'b10;
+                    dec_funnel_sel_b  = 2'b10;
+                    dec_funnel_sel_c  = 2'b00;
+                    dec_funnel_c_keep = 1'b1;
+                end else if (dec_lsl_amt[4]) begin
+                    // LSL #1..16 (funnel_amt = 31..16)
+                    dec_funnel_amt_lo = dec_lsl_amt[3:0];
+                    dec_funnel_sel_a  = 2'b00;
+                    dec_funnel_sel_b  = 2'b11;
+                    dec_funnel_sel_c  = 2'b11;
+                    dec_funnel_c_idx  = dec_lsl_amt;
+                    dec_funnel_c_keep = 1'b0;
+                end else begin
+                    // LSL #17..31 (funnel_amt = 15..1)
+                    dec_funnel_amt_lo = dec_lsl_amt[3:0];
+                    dec_funnel_sel_a  = 2'b00;
+                    dec_funnel_sel_b  = 2'b00;
+                    dec_funnel_sel_c  = 2'b10;
+                    dec_funnel_c_idx  = dec_lsl_amt;
+                    dec_funnel_c_keep = 1'b0;
+                end
+            end
+            2'b01: begin // LSR #n (#0 -> LSR #32)
+                if (dec_sh_amt == 5'd0) begin
+                    dec_funnel_amt_lo = 4'd0;
+                    dec_funnel_sel_a  = 2'b00;
+                    dec_funnel_sel_b  = 2'b00;
+                    dec_funnel_sel_c  = 2'b00;
+                    dec_funnel_c_idx  = 5'd31;
+                    dec_funnel_c_keep = 1'b0;
+                end else if (dec_sh_amt[4]) begin
+                    // LSR #16..31
+                    dec_funnel_amt_lo = dec_sh_amt[3:0];
+                    dec_funnel_sel_a  = 2'b11;
+                    dec_funnel_sel_b  = 2'b00;
+                    dec_funnel_sel_c  = 2'b00;
+                    dec_funnel_c_idx  = dec_sh_amt - 5'd1;
+                    dec_funnel_c_keep = 1'b0;
+                end else begin
+                    // LSR #1..15
+                    dec_funnel_amt_lo = dec_sh_amt[3:0];
+                    dec_funnel_sel_a  = 2'b10;
+                    dec_funnel_sel_b  = 2'b10;
+                    dec_funnel_sel_c  = 2'b00;
+                    dec_funnel_c_idx  = dec_sh_amt - 5'd1;
+                    dec_funnel_c_keep = 1'b0;
+                end
+            end
+            2'b10: begin // ASR #n (#0 -> ASR #32)
+                if (dec_sh_amt == 5'd0) begin
+                    dec_funnel_amt_lo = 4'd0;
+                    dec_funnel_sel_a  = 2'b01;
+                    dec_funnel_sel_b  = 2'b01;
+                    dec_funnel_sel_c  = 2'b01;
+                    dec_funnel_c_idx  = 5'd31;
+                    dec_funnel_c_keep = 1'b0;
+                end else if (dec_sh_amt[4]) begin
+                    // ASR #16..31
+                    dec_funnel_amt_lo = dec_sh_amt[3:0];
+                    dec_funnel_sel_a  = 2'b11;
+                    dec_funnel_sel_b  = 2'b01;
+                    dec_funnel_sel_c  = 2'b01;
+                    dec_funnel_c_idx  = dec_sh_amt - 5'd1;
+                    dec_funnel_c_keep = 1'b0;
+                end else begin
+                    // ASR #1..15
+                    dec_funnel_amt_lo = dec_sh_amt[3:0];
+                    dec_funnel_sel_a  = 2'b10;
+                    dec_funnel_sel_b  = 2'b10;
+                    dec_funnel_sel_c  = 2'b01;
+                    dec_funnel_c_idx  = dec_sh_amt - 5'd1;
+                    dec_funnel_c_keep = 1'b0;
+                end
+            end
+            2'b11: begin // ROR #n (#0 -> RRX)
+                if (dec_sh_amt == 5'd0) begin
+                    dec_funnel_amt_lo = 4'd1;
+                    dec_funnel_sel_a  = 2'b10;
+                    dec_funnel_sel_b  = 2'b10;
+                    dec_funnel_sel_c  = 2'b00;
+                    dec_funnel_rrx    = 1'b1;
+                    dec_funnel_c_idx  = 5'd0;
+                    dec_funnel_c_keep = 1'b0;
+                end else if (dec_sh_amt[4]) begin
+                    // ROR #16..31
+                    dec_funnel_amt_lo = dec_sh_amt[3:0];
+                    dec_funnel_sel_a  = 2'b11;
+                    dec_funnel_sel_b  = 2'b11;
+                    dec_funnel_sel_c  = 2'b11;
+                    dec_funnel_c_idx  = dec_sh_amt - 5'd1;
+                    dec_funnel_c_keep = 1'b0;
+                end else begin
+                    // ROR #1..15
+                    dec_funnel_amt_lo = dec_sh_amt[3:0];
+                    dec_funnel_sel_a  = 2'b10;
+                    dec_funnel_sel_b  = 2'b10;
+                    dec_funnel_sel_c  = 2'b10;
+                    dec_funnel_c_idx  = dec_sh_amt - 5'd1;
+                    dec_funnel_c_keep = 1'b0;
+                end
+            end
+        endcase
+
+        if ((dec_cls == CLS_LDR) || (dec_cls == CLS_STR)) begin
+            dec_eff_alu_op = alu_op_t'(dec_mem_up ? ALU_ADD : ALU_SUB);
+        end else if ((dec_cls == CLS_BRANCH) || (dec_cls == CLS_TBLH)) begin
+            dec_eff_alu_op = ALU_ADD;
+        end else begin
+            dec_eff_alu_op = dec_alu_op;
+        end
+
+        dec_alu_inv_a    = 1'b0;
+        dec_alu_inv_b    = 1'b0;
+        dec_alu_cin_sel  = 2'b00;
+        dec_alu_is_arith = 1'b0;
+        case (dec_eff_alu_op)
+            ALU_SUB, ALU_CMP: begin dec_alu_inv_b = 1'b1; dec_alu_cin_sel = 2'b01; dec_alu_is_arith = 1'b1; end
+            ALU_RSB:          begin dec_alu_inv_a = 1'b1; dec_alu_cin_sel = 2'b01; dec_alu_is_arith = 1'b1; end
+            ALU_ADD, ALU_CMN: begin dec_alu_cin_sel = 2'b00; dec_alu_is_arith = 1'b1; end
+            ALU_ADC:          begin dec_alu_cin_sel = 2'b10; dec_alu_is_arith = 1'b1; end
+            ALU_SBC:          begin dec_alu_inv_b = 1'b1; dec_alu_cin_sel = 2'b10; dec_alu_is_arith = 1'b1; end
+            ALU_RSC:          begin dec_alu_inv_a = 1'b1; dec_alu_cin_sel = 2'b10; dec_alu_is_arith = 1'b1; end
+            default:          ;
+        endcase
     end
 
     // =========================================================================
-    // Hazard Detection (Fast 4-bit Arch Reg Compare — removes calc_pid from critical path!)
+    // Hazard Detection (Fast 4-bit Arch Reg Compare — removes calc_pid & deep decode from critical path!)
     // =========================================================================
+    logic id_rs_used_hz;
     always_comb begin
+        // 2-LUT exact rs_used for hazard check (bypasses pabt/undef/thumb-bl/16-bit empty-reglist decode!)
+        if (uop_active) begin
+            id_rs_used_hz = (uop_kind == 2'd0) ? ~uop_is_load : (uop_kind == 2'd2);
+        end else begin
+            case (dec_instr[27:25])
+                3'b000:         id_rs_used_hz = dec_instr[4] && !(dec_instr[7] && dec_instr[20] && (dec_instr[6:5] != 2'b00));
+                3'b010, 3'b011: id_rs_used_hz = ~dec_instr[20];
+                3'b100:         id_rs_used_hz = ~dec_instr[20];
+                3'b111:         id_rs_used_hz = ~dec_instr[20] && ~dec_instr[24];
+                default:        id_rs_used_hz = 1'b0;
+            endcase
+        end
+
         load_use_hazard = 1'b0;
 
         // Check if EX holds a LDR whose target matches any source needed by ID
+        // (Exact 1-cycle ARM920T load-use interlock; WB forwards wb_load_fmt directly into EX!)
         if (id_ex_valid && (id_ex_cls == CLS_LDR) && id_ex_rd_we) begin
             if ((dec_rn_used && (dec_rn == id_ex_rd_idx)) ||
                 (dec_rm_used && (dec_rm == id_ex_rd_idx)) ||
-                (dec_rs_used && (dec_rs == id_ex_rd_idx))) begin
+                (id_rs_used_hz && (dec_rs == id_ex_rd_idx))) begin
                 load_use_hazard = 1'b1;
             end
         end
 
-        // Check if MEM holds a LDR whose target matches any source needed by ID
+        // Authentic ARM920T 2-cycle interlock when a load feeds a shifted Rm or multiplier operand
+        // (Also severs u_dcache M10K from the inline funnel shifter and DSP multiplier for 80+ MHz!)
         if (ex_mem_valid && ex_mem_mem_req && !ex_mem_mem_we && ex_mem_rd_we) begin
-            if ((dec_rn_used && (dec_rn == ex_mem_rd_idx)) ||
-                (dec_rm_used && (dec_rm == ex_mem_rd_idx)) ||
-                (dec_rs_used && (dec_rs == ex_mem_rd_idx))) begin
+            if (dec_rm_used && (dec_rm == ex_mem_rd_idx) && !dec_use_imm
+                && (dec_sh_by_reg || (dec_sh_amt != 5'd0) || (dec_sh_type != 2'b00))) begin
+                load_use_hazard = 1'b1;
+            end
+            if ((dec_cls == CLS_MUL)
+                && ((dec_rn_used && (dec_rn == ex_mem_rd_idx))
+                 || (dec_rm_used && (dec_rm == ex_mem_rd_idx))
+                 || (id_rs_used_hz && (dec_rs == ex_mem_rd_idx)))) begin
                 load_use_hazard = 1'b1;
             end
         end
@@ -1036,50 +1260,49 @@ module gp32_arm9 (
         wb_final_w0_val = (mem_wb_mem_req && !mem_wb_mem_we) ? wb_load_fmt : mem_wb_rd_val;
     end
 
+    // Factored 1-bit EX forwarding selects -> EVERY *_fwd_noldr packs into ONE 6-LUT (5 inputs) with ZERO PID compares in EX!
+    (* keep = 1 *) logic ex_rn_sel_rd, ex_rn_sel_w1, ex_rn_sel_ld;
+    (* keep = 1 *) logic ex_rm_sel_rd, ex_rm_sel_w1, ex_rm_sel_ld;
+    (* keep = 1 *) logic ex_rs_sel_rd, ex_rs_sel_w1, ex_rs_sel_ld;
     logic [31:0] ex_rn_fwd, ex_rm_fwd, ex_rs_fwd;
+    logic [31:0] ex_rn_fwd_noldr, ex_rm_fwd_noldr, ex_rs_fwd_noldr;
     logic [31:0] ex_base_val, ex_store_val;
     always_comb begin
-        // Forward Rn (newest producer wins: EX/MEM > MEM/WB > ID/EX)
-        // Note: load_use_hazard guarantees a LDR in WB is never needed by EX (always read via regfile WB bypass in ID),
-        // keeping M10K d_rdata completely off the EX ALU critical path!
-        ex_rn_fwd = id_ex_rn_val;
-        if (!id_ex_rn_is_pc) begin
-            if (mem_wb_valid && mem_wb_w1_en && (mem_wb_w1_pid == id_ex_rn_pid)) ex_rn_fwd = mem_wb_w1_val;
-            if (mem_wb_valid && mem_wb_rd_we && !(mem_wb_mem_req && !mem_wb_mem_we) && (mem_wb_rd_pid == id_ex_rn_pid)) ex_rn_fwd = mem_wb_rd_val;
-            if (ex_mem_valid && ex_mem_w1_en && (ex_mem_w1_pid == id_ex_rn_pid)) ex_rn_fwd = ex_mem_w1_val;
-            if (ex_mem_valid && ex_mem_rd_we && !(ex_mem_mem_req && !ex_mem_mem_we) && (ex_mem_rd_pid == id_ex_rn_pid)) ex_rn_fwd = ex_mem_rd_val;
-        end
+        ex_rn_sel_rd = id_ex_rn_eq_em_rd && ex_mem_rd_noldr;
+        ex_rn_sel_w1 = id_ex_rn_eq_em_w1 && ex_mem_w1_v;
+        ex_rn_sel_ld = id_ex_rn_eq_mw_ld && !ex_rn_sel_rd && !ex_rn_sel_w1;
 
-        // Forward Rm
-        ex_rm_fwd = id_ex_rm_val;
-        if (!id_ex_rm_is_pc) begin
-            if (mem_wb_valid && mem_wb_w1_en && (mem_wb_w1_pid == id_ex_rm_pid)) ex_rm_fwd = mem_wb_w1_val;
-            if (mem_wb_valid && mem_wb_rd_we && !(mem_wb_mem_req && !mem_wb_mem_we) && (mem_wb_rd_pid == id_ex_rm_pid)) ex_rm_fwd = mem_wb_rd_val;
-            if (ex_mem_valid && ex_mem_w1_en && (ex_mem_w1_pid == id_ex_rm_pid)) ex_rm_fwd = ex_mem_w1_val;
-            if (ex_mem_valid && ex_mem_rd_we && !(ex_mem_mem_req && !ex_mem_mem_we) && (ex_mem_rd_pid == id_ex_rm_pid)) ex_rm_fwd = ex_mem_rd_val;
-        end
+        ex_rm_sel_rd = id_ex_rm_eq_em_rd && ex_mem_rd_noldr;
+        ex_rm_sel_w1 = id_ex_rm_eq_em_w1 && ex_mem_w1_v;
+        ex_rm_sel_ld = id_ex_rm_eq_mw_ld && !ex_rm_sel_rd && !ex_rm_sel_w1;
 
-        // Forward Rs / Store Rd
-        ex_rs_fwd = id_ex_rs_val;
-        if (!id_ex_rs_is_pc) begin
-            if (mem_wb_valid && mem_wb_w1_en && (mem_wb_w1_pid == id_ex_rs_pid)) ex_rs_fwd = mem_wb_w1_val;
-            if (mem_wb_valid && mem_wb_rd_we && !(mem_wb_mem_req && !mem_wb_mem_we) && (mem_wb_rd_pid == id_ex_rs_pid)) ex_rs_fwd = mem_wb_rd_val;
-            if (ex_mem_valid && ex_mem_w1_en && (ex_mem_w1_pid == id_ex_rs_pid)) ex_rs_fwd = ex_mem_w1_val;
-            if (ex_mem_valid && ex_mem_rd_we && !(ex_mem_mem_req && !ex_mem_mem_we) && (ex_mem_rd_pid == id_ex_rs_pid)) ex_rs_fwd = ex_mem_rd_val;
-        end
+        ex_rs_sel_rd = id_ex_rs_eq_em_rd && ex_mem_rd_noldr;
+        ex_rs_sel_w1 = id_ex_rs_eq_em_w1 && ex_mem_w1_v;
+        ex_rs_sel_ld = id_ex_rs_eq_mw_ld && !ex_rs_sel_rd && !ex_rs_sel_w1;
+
+        // Non-load forwarding (PURE FFs -> 1-LUT 3:1 mux, zero M10K u_dcache path into funnel shifter & DSP mul!)
+        ex_rn_fwd_noldr = ex_rn_sel_rd ? ex_mem_rd_val : (ex_rn_sel_w1 ? ex_mem_w1_val : id_ex_rn_val);
+        ex_rm_fwd_noldr = ex_rm_sel_rd ? ex_mem_rd_val : (ex_rm_sel_w1 ? ex_mem_w1_val : id_ex_rm_val);
+        ex_rs_fwd_noldr = ex_rs_sel_rd ? ex_mem_rd_val : (ex_rs_sel_w1 ? ex_mem_w1_val : id_ex_rs_val);
+
+        // Full forwarding adds a single 2:1 mux for WB formatted load (exact 1-cycle unshifted LDR_USE!)
+        ex_rn_fwd = ex_rn_sel_ld ? wb_load_fmt : ex_rn_fwd_noldr;
+        ex_rm_fwd = ex_rm_sel_ld ? wb_load_fmt : ex_rm_fwd_noldr;
+        ex_rs_fwd = ex_rs_sel_ld ? wb_load_fmt : ex_rs_fwd_noldr;
 
         ex_base_val  = id_ex_use_uop_base ? uop_base_r : ex_rn_fwd;
         ex_store_val = id_ex_use_uop_aux  ? uop_aux_r  : ex_rs_fwd;
     end
 
     logic        ex_cond_pass;
-    logic [31:0] alu_res_comb, alu_sh_out;
+    logic [31:0] alu_add_sum_comb, alu_logic_res_comb, alu_res_comb, alu_sh_out;
     logic        alu_sh_carry;
     logic [3:0]  alu_nzcv_comb;
     logic        ex_alu_op_is_mem;
     alu_op_t     ex_eff_alu_op;
-    logic [31:0] alu_op_b_sel;
-    logic        alu_op_b_carry_sel;
+    logic [31:0] alu_op_b_noshift;
+    logic        alu_op_b_noshift_carry;
+    logic        ex_use_imm_shift;
 
     always_comb begin
         ex_cond_pass     = eval_cond(id_ex_cond, cpsr[31:28]);
@@ -1092,62 +1315,82 @@ module gp32_arm9 (
             ex_eff_alu_op = id_ex_alu_op;
         end
 
-        // Decouple barrel shifter from ALU for 100+ MHz Cyclone V timing:
-        // Unshifted / immediate ops (85%+) bypass shifter in 1 cycle; non-zero shifts register sh_out_r in 1 cycle!
+        // Exact ARM920T Barrel Shifter Timing:
+        //   - Immediate shifts (LSL/LSR/ASR/ROR #imm, RRX): 0 extra cycles (inline funnel shift in EX!)
+        //   - Register-specified shifts (LSL/LSR/ASR/ROR Rs): +1 ce_cpu cycle (sh_busy)
         ex_needs_shift = id_ex_valid && ex_cond_pass
-                      && ((id_ex_cls == CLS_ALU) || (id_ex_cls == CLS_LDR) || (id_ex_cls == CLS_STR))
+                      && (id_ex_cls == CLS_ALU)
                       && !id_ex_use_imm
-                      && (id_ex_sh_by_reg || (id_ex_sh_amt != 5'd0) || (id_ex_sh_type != 2'b00));
+                      && id_ex_sh_by_reg;
         sh_busy        = ex_needs_shift && !sh_done;
 
+        // Pre-mux non-shifted B operands in parallel with funnel shifter so u_alu folds shift-mux + inv_b into 1 LUT!
         if (sh_done) begin
-            alu_op_b_sel       = sh_out_r;
-            alu_op_b_carry_sel = sh_carry_r;
+            alu_op_b_noshift       = sh_out_r;
+            alu_op_b_noshift_carry = sh_carry_r;
         end else if (id_ex_use_imm) begin
-            alu_op_b_sel       = id_ex_imm32;
-            alu_op_b_carry_sel = id_ex_imm_rot_zero ? cpsr[29] : id_ex_imm32[31];
+            alu_op_b_noshift       = id_ex_imm32;
+            alu_op_b_noshift_carry = id_ex_imm_rot_zero ? cpsr[29] : id_ex_imm32[31];
         end else begin
-            alu_op_b_sel       = ex_rm_fwd;
-            alu_op_b_carry_sel = cpsr[29];
+            // Unshifted Rm (including 1-cycle LDR_USE!): bypasses barrel shifter completely!
+            alu_op_b_noshift       = ex_rm_fwd;
+            alu_op_b_noshift_carry = cpsr[29];
         end
+        ex_use_imm_shift = !sh_done && id_ex_has_imm_shift;
     end
 
     gp32_arm9_alu u_alu (
-        .sh_in        (ex_rm_fwd),
-        .sh_type      (id_ex_sh_type),
-        .sh_by_reg    (id_ex_sh_by_reg),
-        .sh_amt_imm   (id_ex_sh_amt),
-        .sh_amt_reg   (ex_rs_fwd[7:0]),
-        .sh_c_in      (cpsr[29]),
-        .sh_out       (alu_sh_out),
-        .sh_carry_out (alu_sh_carry),
+        .sh_in             (ex_rm_fwd_noldr),
+        .sh_type           (id_ex_sh_type),
+        .sh_by_reg         (id_ex_sh_by_reg),
+        .sh_amt_reg        (ex_rs_fwd[7:0]),
+        .sh_c_in           (cpsr[29]),
+        .funnel_amt_lo     (id_ex_funnel_amt_lo),
+        .funnel_sel_a      (id_ex_funnel_sel_a),
+        .funnel_sel_b      (id_ex_funnel_sel_b),
+        .funnel_sel_c      (id_ex_funnel_sel_c),
+        .funnel_rrx        (id_ex_funnel_rrx),
+        .funnel_c_idx      (id_ex_funnel_c_idx),
+        .funnel_c_keep     (id_ex_funnel_c_keep),
+        .sh_out            (alu_sh_out),
+        .sh_carry_out      (alu_sh_carry),
 
-        .op_a         ((id_ex_cls == CLS_BRANCH) ? (id_ex_pc + (id_ex_thumb ? 32'd4 : 32'd8)) : ex_base_val),
-        .op_b         (alu_op_b_sel),
-        .op_b_carry   (alu_op_b_carry_sel),
-        .alu_op       (ex_eff_alu_op),
-        .c_in         (cpsr[29]),
-        .v_in         (cpsr[28]),
-        .alu_res      (alu_res_comb),
-        .nzcv_out     (alu_nzcv_comb)
+        .op_a              ((id_ex_cls == CLS_BRANCH) ? (id_ex_pc + (id_ex_thumb ? 32'd4 : 32'd8)) : ex_base_val),
+        .op_b_noshift      (alu_op_b_noshift),
+        .op_b_noshift_c    (alu_op_b_noshift_carry),
+        .use_imm_shift     (ex_use_imm_shift),
+        .alu_op            (ex_eff_alu_op),
+        .alu_inv_a         (id_ex_alu_inv_a),
+        .alu_inv_b         (id_ex_alu_inv_b),
+        .alu_cin_sel       (id_ex_alu_cin_sel),
+        .alu_is_arith      (id_ex_alu_is_arith),
+        .c_in              (cpsr[29]),
+        .v_in              (cpsr[28]),
+        .alu_add_sum       (alu_add_sum_comb),
+        .alu_logic_res     (alu_logic_res_comb),
+        .alu_res           (alu_res_comb),
+        .nzcv_out          (alu_nzcv_comb)
     );
 
-    // 2-Cycle Pipelined DSP Multiplier
+    // Exact ARM920T Booth-Paced DSP Multiplier (2+m cycles for MUL/MLA, 3+m for 64-bit)
     logic mul_start_comb;
-    assign mul_start_comb = id_ex_valid && (id_ex_cls == CLS_MUL) && ex_cond_pass && !mul_started && !mul_done && !stall_wb;
+    assign mul_start_comb = id_ex_valid && (id_ex_cls == CLS_MUL) && ex_cond_pass && !mul_started && !mul_done && !stall_wb && !wb_flush;
     assign mul_busy       = id_ex_valid && (id_ex_cls == CLS_MUL) && ex_cond_pass && !mul_done;
     assign ex_stall       = mul_busy || sh_busy;
 
     gp32_arm9_mul u_mul (
         .clk_sys   (clk_sys),
         .rst_cpu   (rst_cpu),
+        .ce_cpu    (ce_cpu),
+        .stall_wb  (stall_wb),
+        .flush     (wb_flush),
         .start     (mul_start_comb),
         .is_long   (id_ex_mul_long),
         .is_signed (id_ex_mul_signed),
         .is_accum  (id_ex_mul_accum),
-        .op_rm     (ex_rm_fwd),
-        .op_rs     (ex_rs_fwd),
-        .acc_lo    (ex_rn_fwd),
+        .op_rm     (ex_rm_fwd_noldr),
+        .op_rs     (ex_rs_fwd_noldr),
+        .acc_lo    (ex_rn_fwd_noldr),
         .acc_hi    (uop_aux_r),
         .done      (mul_done),
         .res_lo    (mul_res_lo),
@@ -1174,7 +1417,10 @@ module gp32_arm9 (
     logic        ex_is_priv;
     logic        ex_mode_changed;
     logic [31:0] ex_mem_addr_comb;
-    logic [31:0] ex_wb_base_val_comb;
+    logic [31:0] ex_w1_non_arith_val;
+    logic        ex_w1_from_arith;
+    logic [31:0] ex_non_arith_rd_val;
+    logic        ex_rd_from_arith;
     logic        ex_writes_pc;
 
     always_comb begin
@@ -1192,9 +1438,29 @@ module gp32_arm9 (
         ex_is_priv          = (cpsr[4:0] != MODE_USR);
         ex_mode_changed     = 1'b0;
         ex_msr_val          = id_ex_use_imm ? id_ex_imm32 : ex_rm_fwd;
-        ex_mem_addr_comb    = id_ex_mem_pre ? alu_res_comb : ex_base_val;
-        ex_wb_base_val_comb = id_ex_use_wb_off ? (ex_base_val + id_ex_wb_base_off) : alu_res_comb;
+        // LDR/STR addresses always use the adder directly -> zero logical-op mux on ex_mem_mem_addr!
+        ex_mem_addr_comb    = id_ex_mem_pre ? alu_add_sum_comb : ex_base_val;
+        // Pre-mux non-adder W1 values (LDM/STM wb_off adder & MUL RdHi) in parallel -> single 2:1 mux to ex_mem_w1_val!
+        ex_w1_from_arith    = !(id_ex_use_wb_off || ((id_ex_cls == CLS_MUL) && id_ex_mul_long));
+        ex_w1_non_arith_val = id_ex_use_wb_off ? (ex_base_val + id_ex_wb_base_off) : mul_res_hi;
         ex_writes_pc        = (id_ex_cls == CLS_ALU) && (id_ex_alu_op[3:2] != 2'b10) && (id_ex_rd_idx == 4'd15);
+
+        // Pre-mux all non-adder Rd results in parallel with the 33-bit adder -> single 2:1 mux to ex_mem_rd_val!
+        ex_rd_from_arith    = (id_ex_cls == CLS_ALU) && id_ex_alu_is_arith;
+        ex_non_arith_rd_val = alu_logic_res_comb;
+        case (id_ex_cls)
+            CLS_MUL:     ex_non_arith_rd_val = mul_res_lo;
+            CLS_BRANCH:  ex_non_arith_rd_val = id_ex_pc + 32'd4;
+            CLS_TBLH:    ex_non_arith_rd_val = (id_ex_pc + 32'd2) | 32'd1;
+            CLS_MRS:     ex_non_arith_rd_val = id_ex_psr_spsr ? rf_spsr_rdata : cpsr;
+            CLS_CP15:    ex_non_arith_rd_val = cp15_rdata;
+            CLS_SWI,
+            CLS_UND:     ex_non_arith_rd_val = id_ex_pc + (id_ex_thumb ? 32'd2 : 32'd4);
+            CLS_PABT,
+            CLS_IRQ_ENT,
+            CLS_FIQ_ENT: ex_non_arith_rd_val = id_ex_pc + 32'd4;
+            default:     ex_non_arith_rd_val = alu_logic_res_comb;
+        endcase
 
         if (id_ex_valid && !stall_wb && !ex_stall) begin
             if (!ex_cond_pass) begin
@@ -1232,7 +1498,7 @@ module gp32_arm9 (
                     CLS_BRANCH: begin
                         ex_flush       = 1'b1;
                         ex_flush_thumb = cpsr[5];
-                        ex_flush_pc    = cpsr[5] ? {alu_res_comb[31:1], 1'b0} : {alu_res_comb[31:2], 2'b00};
+                        ex_flush_pc    = id_ex_br_target;
                     end
 
                     CLS_TBLH: begin
@@ -1424,26 +1690,38 @@ module gp32_arm9 (
     logic [31:0] flush_target_pc;
     logic        flush_target_thumb;
     logic [31:0] if_seq_pc;
+    logic [31:2] if_ready_pc_w;
+    logic        ex_br_spec_en;
     logic        if_accept_icache;
 
     always_comb begin
         any_flush          = wb_flush || ex_flush;
+        // Speculative branch target on i_addr is independent of cpsr/ex_cond_pass/ex_stall -> 80+ MHz u_icache!
+        ex_br_spec_en      = id_ex_valid && id_ex_is_branch && !stall_wb && !wb_flush;
+        ex_br_spec_accept  = ex_br_spec_en && i_ready && !i_abort;
+        ex_br_fast_flush   = ex_br_spec_en && ex_cond_pass;
+        ex_br_fast_accept  = ex_br_fast_flush && i_ready && !i_abort;
         flush_target_pc    = wb_dabt ? (vec_base | VEC_DABT) : (wb_branch_en ? wb_branch_pc : ex_flush_pc);
         flush_target_thumb = wb_dabt ? 1'b0 : (wb_branch_en ? wb_branch_thumb : ex_flush_thumb);
 
-        stall_id  = stall_wb || ex_stall || load_use_hazard || pc_load_wait || !ce_cpu || wfi_halted || (uop_active && !dec_uop_last);
-        id_hold   = stall_id || (if_id_valid && dec_starts_uop);
+        stall_id  = stall_wb || ex_stall || load_use_hazard || ld_use_hold || (br_hold_cnt != 2'd0) || pc_load_wait || !ce_cpu || wfi_halted || (uop_active && !dec_uop_last);
+        id_hold   = if_id_valid && (stall_id || dec_starts_uop);
         if_seq_pc = if_pc + (if_thumb ? 32'd2 : 32'd4);
 
         // Accept from M10K I-Cache whenever skid buffer is empty and M10K word for if_pc is ready
         if_accept_icache = if_fetched && i_ready && !if_skid_valid;
 
-        i_req = !rst_cpu;
-        if (if_accept_icache) begin
-            i_addr = {if_seq_pc[31:2], 2'b00};
+        // Pre-mux next PC before i_ready so i_ready sees only a single 2:1 mux on i_addr!
+        if (ex_br_spec_en && !i_abort) begin
+            if_ready_pc_w = id_ex_br_target[31:2];
+        end else if (if_fetched && !if_skid_valid) begin
+            if_ready_pc_w = if_seq_pc[31:2];
         end else begin
-            i_addr = {if_pc[31:2], 2'b00};
+            if_ready_pc_w = if_pc[31:2];
         end
+
+        i_req  = !rst_cpu;
+        i_addr = i_ready ? {if_ready_pc_w, 2'b00} : {if_pc[31:2], 2'b00};
     end
 
     // =========================================================================
@@ -1457,6 +1735,7 @@ module gp32_arm9 (
     always_ff @(posedge clk_sys) begin
         if (rst_cpu) begin
             cpsr           <= {4'b0000, 20'd0, 1'b1, 1'b1, 1'b0, MODE_SVC};
+            cpu_is_priv_r  <= 1'b1;
             if_pc              <= boot_vec_override ? boot_vec_addr : VEC_RESET;
             if_thumb           <= 1'b0;
             if_fetched         <= 1'b0;
@@ -1497,13 +1776,41 @@ module gp32_arm9 (
             uop_cond       <= 4'hE;
             uop_base_r     <= 32'd0;
             uop_aux_r      <= 32'd0;
-            id_ex_valid    <= 1'b0;
-            id_ex_loads_pc <= 1'b0;
+            id_ex_valid             <= 1'b0;
+            id_ex_loads_pc          <= 1'b0;
+            id_ex_is_branch         <= 1'b0;
+            id_ex_has_imm_shift     <= 1'b0;
+            id_ex_funnel_amt_lo     <= 4'd0;
+            id_ex_funnel_sel_a      <= 2'b10;
+            id_ex_funnel_sel_b      <= 2'b10;
+            id_ex_funnel_sel_c      <= 2'b00;
+            id_ex_funnel_rrx        <= 1'b0;
+            id_ex_funnel_c_idx      <= 5'd0;
+            id_ex_funnel_c_keep     <= 1'b1;
+            id_ex_alu_inv_a         <= 1'b0;
+            id_ex_alu_inv_b         <= 1'b0;
+            id_ex_alu_cin_sel       <= 2'b00;
+            id_ex_alu_is_arith      <= 1'b0;
+            id_ex_rn_eq_em_rd       <= 1'b0;
+            id_ex_rn_eq_em_w1       <= 1'b0;
+            id_ex_rn_eq_mw_ld       <= 1'b0;
+            id_ex_rm_eq_em_rd       <= 1'b0;
+            id_ex_rm_eq_em_w1       <= 1'b0;
+            id_ex_rm_eq_mw_ld       <= 1'b0;
+            id_ex_rs_eq_em_rd       <= 1'b0;
+            id_ex_rs_eq_em_w1       <= 1'b0;
+            id_ex_rs_eq_mw_ld       <= 1'b0;
+            id_ex_br_target         <= 32'd0;
             mul_started    <= 1'b0;
+            sh_latched     <= 1'b0;
             sh_done        <= 1'b0;
             sh_out_r       <= 32'd0;
             sh_carry_r     <= 1'b0;
+            ld_use_hold    <= 1'b0;
+            br_hold_cnt    <= 2'd0;
             ex_mem_valid   <= 1'b0;
+            ex_mem_rd_noldr<= 1'b0;
+            ex_mem_w1_v    <= 1'b0;
             ex_mem_mem_req <= 1'b0;
             ex_mem_loads_pc<= 1'b0;
             ex_mem_spsr_restore <= 1'b0;
@@ -1521,23 +1828,45 @@ module gp32_arm9 (
             dbg_swi_r <= 1'b0;
             dbg_und_r <= 1'b0;
 
-            // Multiplier & 1-cycle registered barrel shifter trackers
+            // Multiplier & exact 1-ce_cpu register-shift trackers
             if (mul_start_comb)  mul_started <= 1'b1;
-            else if (mul_done || wb_flush) mul_started <= 1'b0;
+            else if ((mul_done && !stall_wb) || wb_flush) mul_started <= 1'b0;
 
             if (wb_flush) begin
-                sh_done <= 1'b0;
+                sh_latched <= 1'b0;
+                sh_done    <= 1'b0;
             end else if (!stall_wb) begin
                 if (sh_busy) begin
-                    sh_done    <= 1'b1;
-                    sh_out_r   <= alu_sh_out;
-                    sh_carry_r <= alu_sh_carry;
-                    // Refresh forwarded Rn/Rs into id_ex so a MEM/WB producer retiring on Cycle 1 is preserved!
-                    id_ex_rn_val <= ex_rn_fwd;
-                    id_ex_rs_val <= ex_rs_fwd;
+                    if (!sh_latched) begin
+                        sh_latched <= 1'b1;
+                        sh_out_r   <= alu_sh_out;
+                        sh_carry_r <= alu_sh_carry;
+                    end
+                    if (ce_cpu) begin
+                        sh_done <= 1'b1;
+                    end
                 end else begin
-                    sh_done <= 1'b0;
+                    sh_latched <= 1'b0;
+                    sh_done    <= 1'b0;
                 end
+            end
+
+            // Exact 1-ce_cpu load-use interlock & exact 3-ce_cpu taken branch pacing
+            if (any_flush) begin
+                ld_use_hold <= 1'b0;
+            end else if (!stall_wb && !ex_stall) begin
+                if (load_use_hazard && !ce_cpu) ld_use_hold <= 1'b1;
+                else if (ce_cpu)                ld_use_hold <= 1'b0;
+            end
+
+            if (wb_flush) begin
+                br_hold_cnt <= 2'd0;
+            end else if (ex_br_fast_flush) begin
+                br_hold_cnt <= ce_cpu ? 2'd0 : 2'd1;
+            end else if (ex_flush) begin
+                br_hold_cnt <= 2'd0;
+            end else if (!stall_wb && ce_cpu && if_id_valid && (br_hold_cnt != 2'd0)) begin
+                br_hold_cnt <= br_hold_cnt - 2'd1;
             end
 
             // Wait-For-Interrupt (MCR p15, 0, Rd, c7, c0, 4) halt/wake tracker
@@ -1561,13 +1890,16 @@ module gp32_arm9 (
             end
 
             if (wb_dabt) begin
-                cpsr <= {cpsr[31:8], 1'b1, cpsr[6], 1'b0, MODE_ABT};
+                cpsr          <= {cpsr[31:8], 1'b1, cpsr[6], 1'b0, MODE_ABT};
+                cpu_is_priv_r <= 1'b1;
             end else if (wb_branch_en) begin
                 if (mem_wb_spsr_restore) begin
-                    cpsr <= rf_spsr_rdata;
+                    cpsr          <= rf_spsr_rdata;
+                    cpu_is_priv_r <= (rf_spsr_rdata[4:0] != MODE_USR);
                 end
             end else if (ex_cpsr_we) begin
-                cpsr <= ex_new_cpsr;
+                cpsr          <= ex_new_cpsr;
+                cpu_is_priv_r <= (ex_new_cpsr[4:0] != MODE_USR);
             end
 
             // -----------------------------------------------------------------
@@ -1591,12 +1923,10 @@ module gp32_arm9 (
                     mem_wb_addr_lo      <= ex_mem_mem_addr[1:0];
                     mem_wb_rd_we        <= ex_mem_rd_we;
                     mem_wb_rd_idx       <= ex_mem_rd_idx;
-                    mem_wb_rd_pid       <= ex_mem_rd_pid;
                     mem_wb_rd_user      <= ex_mem_rd_user;
                     mem_wb_rd_val       <= ex_mem_rd_val;
                     mem_wb_w1_en        <= ex_mem_w1_en;
                     mem_wb_w1_idx       <= ex_mem_w1_idx;
-                    mem_wb_w1_pid       <= ex_mem_w1_pid;
                     mem_wb_w1_val       <= ex_mem_w1_val;
                     mem_wb_loads_pc     <= ex_mem_loads_pc;
                     mem_wb_spsr_restore <= ex_mem_spsr_restore;
@@ -1610,6 +1940,8 @@ module gp32_arm9 (
                 // -------------------------------------------------------------
                 if (wb_flush || ex_stall) begin
                     ex_mem_valid        <= 1'b0;
+                    ex_mem_rd_noldr     <= 1'b0;
+                    ex_mem_w1_v         <= 1'b0;
                     ex_mem_mem_req      <= 1'b0;
                     ex_mem_loads_pc     <= 1'b0;
                     ex_mem_spsr_restore <= 1'b0;
@@ -1625,14 +1957,16 @@ module gp32_arm9 (
                     ex_mem_mem_addr     <= ex_mem_addr_comb;
                     ex_mem_mem_wdata    <= ex_store_val;
                     ex_mem_rd_we        <= 1'b0;
+                    ex_mem_rd_noldr     <= 1'b0;
                     ex_mem_rd_idx       <= id_ex_rd_idx;
                     ex_mem_rd_pid       <= id_ex_rd_pid;
                     ex_mem_rd_user      <= id_ex_rd_user;
-                    ex_mem_rd_val       <= alu_res_comb;
+                    ex_mem_rd_val       <= ex_rd_from_arith ? alu_add_sum_comb : ex_non_arith_rd_val;
                     ex_mem_w1_en        <= 1'b0;
+                    ex_mem_w1_v         <= 1'b0;
                     ex_mem_w1_idx       <= id_ex_wb_base_idx;
                     ex_mem_w1_pid       <= id_ex_wb_base_pid;
-                    ex_mem_w1_val       <= ex_wb_base_val_comb;
+                    ex_mem_w1_val       <= ex_w1_from_arith ? alu_add_sum_comb : ex_w1_non_arith_val;
                     ex_mem_loads_pc     <= 1'b0;
                     ex_mem_spsr_restore <= 1'b0;
                     ex_mem_uop_last     <= id_ex_uop_last || ex_uop_abort;
@@ -1642,17 +1976,17 @@ module gp32_arm9 (
                     if (ex_cond_pass) begin
                         case (id_ex_cls)
                             CLS_ALU: begin
-                                ex_mem_rd_we  <= id_ex_rd_we;
-                                ex_mem_rd_val <= alu_res_comb;
+                                ex_mem_rd_we    <= id_ex_rd_we;
+                                ex_mem_rd_noldr <= id_ex_rd_we;
                             end
                             CLS_MUL: begin
-                                ex_mem_rd_we  <= id_ex_rd_we;
-                                ex_mem_rd_val <= mul_res_lo;
+                                ex_mem_rd_we    <= id_ex_rd_we;
+                                ex_mem_rd_noldr <= id_ex_rd_we;
                                 if (id_ex_mul_long) begin
                                     ex_mem_w1_en  <= 1'b1;
+                                    ex_mem_w1_v   <= 1'b1;
                                     ex_mem_w1_idx <= id_ex_mul_rdhi_idx;
                                     ex_mem_w1_pid <= id_ex_mul_rdhi_pid;
-                                    ex_mem_w1_val <= mul_res_hi;
                                 end
                             end
                             CLS_LDR: begin
@@ -1660,6 +1994,7 @@ module gp32_arm9 (
                                 ex_mem_mem_we       <= 1'b0;
                                 ex_mem_rd_we        <= id_ex_rd_we;
                                 ex_mem_w1_en        <= id_ex_wb_base_en;
+                                ex_mem_w1_v         <= id_ex_wb_base_en;
                                 ex_mem_loads_pc     <= id_ex_loads_pc;
                                 ex_mem_spsr_restore <= id_ex_spsr_restore;
                             end
@@ -1667,67 +2002,68 @@ module gp32_arm9 (
                                 ex_mem_mem_req <= 1'b1;
                                 ex_mem_mem_we  <= 1'b1;
                                 ex_mem_w1_en   <= id_ex_wb_base_en;
+                                ex_mem_w1_v    <= id_ex_wb_base_en;
                             end
                             CLS_BRANCH: begin
                                 if (id_ex_br_link) begin
-                                    ex_mem_rd_we  <= 1'b1;
-                                    ex_mem_rd_idx <= 4'd14;
-                                    ex_mem_rd_pid <= calc_pid(4'd14, cpsr[4:0], 1'b0);
-                                    ex_mem_rd_val <= id_ex_pc + 32'd4;
+                                    ex_mem_rd_we    <= 1'b1;
+                                    ex_mem_rd_noldr <= 1'b1;
+                                    ex_mem_rd_idx   <= 4'd14;
+                                    ex_mem_rd_pid   <= calc_pid(4'd14, cpsr[4:0], 1'b0);
                                 end
                             end
                             CLS_TBLH: begin
-                                ex_mem_rd_we  <= 1'b1;
-                                ex_mem_rd_idx <= 4'd14;
-                                ex_mem_rd_pid <= calc_pid(4'd14, cpsr[4:0], 1'b0);
-                                ex_mem_rd_val <= (id_ex_pc + 32'd2) | 32'd1;
+                                ex_mem_rd_we    <= 1'b1;
+                                ex_mem_rd_noldr <= 1'b1;
+                                ex_mem_rd_idx   <= 4'd14;
+                                ex_mem_rd_pid   <= calc_pid(4'd14, cpsr[4:0], 1'b0);
                             end
                             CLS_MRS: begin
-                                ex_mem_rd_we  <= id_ex_rd_we;
-                                ex_mem_rd_val <= id_ex_psr_spsr ? rf_spsr_rdata : cpsr;
+                                ex_mem_rd_we    <= id_ex_rd_we;
+                                ex_mem_rd_noldr <= id_ex_rd_we;
                             end
                             CLS_CP15: begin
-                                ex_mem_rd_we  <= id_ex_rd_we;
-                                ex_mem_rd_val <= cp15_rdata;
+                                ex_mem_rd_we    <= id_ex_rd_we;
+                                ex_mem_rd_noldr <= id_ex_rd_we;
                             end
                             CLS_SWI: begin
-                                ex_mem_mode   <= MODE_SVC;
-                                ex_mem_rd_we  <= 1'b1;
-                                ex_mem_rd_idx <= 4'd14;
-                                ex_mem_rd_pid <= calc_pid(4'd14, MODE_SVC, 1'b0);
-                                ex_mem_rd_val <= id_ex_pc + (id_ex_thumb ? 32'd2 : 32'd4);
-                                ex_mem_is_swi <= 1'b1;
+                                ex_mem_mode     <= MODE_SVC;
+                                ex_mem_rd_we    <= 1'b1;
+                                ex_mem_rd_noldr <= 1'b1;
+                                ex_mem_rd_idx   <= 4'd14;
+                                ex_mem_rd_pid   <= calc_pid(4'd14, MODE_SVC, 1'b0);
+                                ex_mem_is_swi   <= 1'b1;
                             end
                             CLS_UND: begin
-                                ex_mem_mode   <= MODE_UND;
-                                ex_mem_rd_we  <= 1'b1;
-                                ex_mem_rd_idx <= 4'd14;
-                                ex_mem_rd_pid <= calc_pid(4'd14, MODE_UND, 1'b0);
-                                ex_mem_rd_val <= id_ex_pc + (id_ex_thumb ? 32'd2 : 32'd4);
-                                ex_mem_is_und <= 1'b1;
+                                ex_mem_mode     <= MODE_UND;
+                                ex_mem_rd_we    <= 1'b1;
+                                ex_mem_rd_noldr <= 1'b1;
+                                ex_mem_rd_idx   <= 4'd14;
+                                ex_mem_rd_pid   <= calc_pid(4'd14, MODE_UND, 1'b0);
+                                ex_mem_is_und   <= 1'b1;
                             end
                             CLS_PABT: begin
                                 ex_mem_mode     <= MODE_ABT;
                                 ex_mem_rd_we    <= 1'b1;
+                                ex_mem_rd_noldr <= 1'b1;
                                 ex_mem_rd_idx   <= 4'd14;
                                 ex_mem_rd_pid   <= calc_pid(4'd14, MODE_ABT, 1'b0);
-                                ex_mem_rd_val   <= id_ex_pc + 32'd4;
                                 ex_mem_uop_last <= 1'b0;
                             end
                             CLS_IRQ_ENT: begin
                                 ex_mem_mode     <= MODE_IRQ;
                                 ex_mem_rd_we    <= 1'b1;
+                                ex_mem_rd_noldr <= 1'b1;
                                 ex_mem_rd_idx   <= 4'd14;
                                 ex_mem_rd_pid   <= calc_pid(4'd14, MODE_IRQ, 1'b0);
-                                ex_mem_rd_val   <= id_ex_pc + 32'd4;
                                 ex_mem_uop_last <= 1'b0;
                             end
                             CLS_FIQ_ENT: begin
                                 ex_mem_mode     <= MODE_FIQ;
                                 ex_mem_rd_we    <= 1'b1;
+                                ex_mem_rd_noldr <= 1'b1;
                                 ex_mem_rd_idx   <= 4'd14;
                                 ex_mem_rd_pid   <= calc_pid(4'd14, MODE_FIQ, 1'b0);
-                                ex_mem_rd_val   <= id_ex_pc + 32'd4;
                                 ex_mem_uop_last <= 1'b0;
                             end
                             CLS_MUL_HI: begin
@@ -1736,6 +2072,7 @@ module gp32_arm9 (
                             CLS_NOP: begin
                                 // Empty LDM/STM optional base writeback
                                 ex_mem_w1_en <= id_ex_wb_base_en;
+                                ex_mem_w1_v  <= id_ex_wb_base_en;
                             end
                             default: ;
                         endcase
@@ -1748,6 +2085,8 @@ module gp32_arm9 (
                     end
                 end else begin
                     ex_mem_valid        <= 1'b0;
+                    ex_mem_rd_noldr     <= 1'b0;
+                    ex_mem_w1_v         <= 1'b0;
                     ex_mem_mem_req      <= 1'b0;
                     ex_mem_loads_pc     <= 1'b0;
                     ex_mem_spsr_restore <= 1'b0;
@@ -1767,6 +2106,7 @@ module gp32_arm9 (
                     id_ex_thumb        <= if_id_thumb;
                     id_ex_raw_op       <= if_id_instr;
                     id_ex_cls          <= insn_cls_t'(fiq_take ? CLS_FIQ_ENT : CLS_IRQ_ENT);
+                    id_ex_is_branch    <= 1'b0;
                     id_ex_cond         <= 4'hE;
                     id_ex_rd_we        <= 1'b0;
                     id_ex_wb_base_en   <= 1'b0;
@@ -1794,19 +2134,65 @@ module gp32_arm9 (
                     id_ex_use_imm      <= dec_use_imm;
                     id_ex_imm32        <= dec_imm32;
                     id_ex_imm_rot_zero <= dec_imm_rot_zero;
-                    id_ex_sh_type      <= dec_sh_type;
-                    id_ex_sh_by_reg    <= dec_sh_by_reg;
-                    id_ex_sh_amt       <= dec_sh_amt;
+                    id_ex_sh_type           <= dec_sh_type;
+                    id_ex_sh_by_reg         <= dec_sh_by_reg;
+                    id_ex_has_imm_shift     <= dec_has_imm_shift;
+                    id_ex_funnel_amt_lo     <= dec_funnel_amt_lo;
+                    id_ex_funnel_sel_a      <= dec_funnel_sel_a;
+                    id_ex_funnel_sel_b      <= dec_funnel_sel_b;
+                    id_ex_funnel_sel_c      <= dec_funnel_sel_c;
+                    id_ex_funnel_rrx        <= dec_funnel_rrx;
+                    id_ex_funnel_c_idx      <= dec_funnel_c_idx;
+                    id_ex_funnel_c_keep     <= dec_funnel_c_keep;
+                    id_ex_alu_inv_a         <= dec_alu_inv_a;
+                    id_ex_alu_inv_b         <= dec_alu_inv_b;
+                    id_ex_alu_cin_sel       <= dec_alu_cin_sel;
+                    id_ex_alu_is_arith      <= dec_alu_is_arith;
+                    id_ex_is_branch         <= (dec_cls == CLS_BRANCH);
 
-                    id_ex_rn_is_pc     <= (dec_rn == 4'd15);
-                    id_ex_rm_is_pc     <= (dec_rm == 4'd15);
-                    id_ex_rs_is_pc     <= (dec_rs == 4'd15);
-                    id_ex_rn_val       <= (dec_rn == 4'd15) ? id_pc_plus_val : rf_ra_data;
-                    id_ex_rm_val       <= (dec_rm == 4'd15) ? id_pc_plus_val : rf_rb_data;
-                    id_ex_rs_val       <= (dec_rs == 4'd15) ? ((dec_cls == CLS_STR) ? id_pc_str_val : id_pc_plus_val) : rf_rc_data;
-                    id_ex_rn_pid       <= dec_rn_pid;
-                    id_ex_rm_pid       <= dec_rm_pid;
-                    id_ex_rs_pid       <= dec_rs_pid;
+                    // Pre-decode EX/MEM and MEM/WB-load match bits in ID -> ZERO 5-bit PID comparators in EX!
+                    id_ex_rn_eq_em_rd       <= (dec_rn != 4'd15) && (dec_rn_pid == id_ex_rd_pid);
+                    id_ex_rn_eq_em_w1       <= (dec_rn != 4'd15) && (dec_rn_pid == id_ex_next_w1_pid);
+                    id_ex_rn_eq_mw_ld       <= (dec_rn != 4'd15) && ex_mem_valid && ex_mem_mem_req && !ex_mem_mem_we && ex_mem_rd_we && (dec_rn_pid == ex_mem_rd_pid);
+
+                    id_ex_rm_eq_em_rd       <= (dec_rm != 4'd15) && (dec_rm_pid == id_ex_rd_pid);
+                    id_ex_rm_eq_em_w1       <= (dec_rm != 4'd15) && (dec_rm_pid == id_ex_next_w1_pid);
+                    id_ex_rm_eq_mw_ld       <= (dec_rm != 4'd15) && ex_mem_valid && ex_mem_mem_req && !ex_mem_mem_we && ex_mem_rd_we && (dec_rm_pid == ex_mem_rd_pid);
+
+                    id_ex_rs_eq_em_rd       <= (dec_rs != 4'd15) && (dec_rs_pid == id_ex_rd_pid);
+                    id_ex_rs_eq_em_w1       <= (dec_rs != 4'd15) && (dec_rs_pid == id_ex_next_w1_pid);
+                    id_ex_rs_eq_mw_ld       <= (dec_rs != 4'd15) && ex_mem_valid && ex_mem_mem_req && !ex_mem_mem_we && ex_mem_rd_we && (dec_rs_pid == ex_mem_rd_pid);
+
+                    // Pre-bypass EX/MEM non-loads into id_ex_{rn,rm,rs}_val in ID -> EX only needs a 1-LUT 3:1 mux!
+                    if (dec_rn == 4'd15) begin
+                        id_ex_rn_val <= id_pc_plus_val;
+                    end else if (ex_mem_rd_noldr && (dec_rn_pid == ex_mem_rd_pid)) begin
+                        id_ex_rn_val <= ex_mem_rd_val;
+                    end else if (ex_mem_w1_v && (dec_rn_pid == ex_mem_w1_pid)) begin
+                        id_ex_rn_val <= ex_mem_w1_val;
+                    end else begin
+                        id_ex_rn_val <= rf_ra_data;
+                    end
+
+                    if (dec_rm == 4'd15) begin
+                        id_ex_rm_val <= id_pc_plus_val;
+                    end else if (ex_mem_rd_noldr && (dec_rm_pid == ex_mem_rd_pid)) begin
+                        id_ex_rm_val <= ex_mem_rd_val;
+                    end else if (ex_mem_w1_v && (dec_rm_pid == ex_mem_w1_pid)) begin
+                        id_ex_rm_val <= ex_mem_w1_val;
+                    end else begin
+                        id_ex_rm_val <= rf_rb_data;
+                    end
+
+                    if (dec_rs == 4'd15) begin
+                        id_ex_rs_val <= (dec_cls == CLS_STR) ? id_pc_str_val : id_pc_plus_val;
+                    end else if (ex_mem_rd_noldr && (dec_rs_pid == ex_mem_rd_pid)) begin
+                        id_ex_rs_val <= ex_mem_rd_val;
+                    end else if (ex_mem_w1_v && (dec_rs_pid == ex_mem_w1_pid)) begin
+                        id_ex_rs_val <= ex_mem_w1_val;
+                    end else begin
+                        id_ex_rs_val <= rf_rc_data;
+                    end
                     id_ex_use_uop_base <= dec_use_uop_base;
                     id_ex_use_uop_aux  <= dec_use_uop_aux;
 
@@ -1835,6 +2221,8 @@ module gp32_arm9 (
                     id_ex_psr_mask     <= dec_psr_mask;
                     id_ex_br_link      <= dec_br_link;
                     id_ex_th_bl_pre    <= dec_th_bl_pre;
+                    id_ex_br_target    <= if_id_thumb ? ((if_id_pc + 32'd4 + dec_imm32) & 32'hFFFF_FFFE)
+                                                      : ((if_id_pc + 32'd8 + dec_imm32) & 32'hFFFF_FFFC);
                     id_ex_cp15_wr      <= dec_cp15_wr;
                     id_ex_cp15_crn     <= dec_cp15_crn;
                     id_ex_cp15_crm     <= dec_cp15_crm;
@@ -1843,7 +2231,7 @@ module gp32_arm9 (
                     id_ex_uop_first    <= dec_uop_first;
                     id_ex_uop_last     <= dec_uop_last;
 
-                    if (!if_id_valid || load_use_hazard || pc_load_wait || !ce_cpu || wfi_halted) begin
+                    if (!if_id_valid || load_use_hazard || ld_use_hold || (br_hold_cnt != 2'd0) || pc_load_wait || !ce_cpu || wfi_halted) begin
                         id_ex_valid    <= 1'b0;
                         id_ex_loads_pc <= 1'b0;
                     end else begin
@@ -1860,7 +2248,9 @@ module gp32_arm9 (
                                 uop_cur_off   <= dec_uop_off_next;
                                 uop_wb_off    <= dec_uop_wb_off;
                                 uop_is_load   <= dec_instr[20];
-                                uop_do_wb     <= dec_instr[21] && !(dec_instr[20] && ldm_rlist_eff[dec_instr[19:16]]);
+                                // Real GP32 ARM920T silicon verified (T02=0xBFC16259):
+                                // LDMIA Rn!, {Rn, ...} performs base writeback on final uop!
+                                uop_do_wb     <= dec_instr[21];
                                 uop_user_bank <= dec_instr[22] && !(dec_instr[20] && dec_instr[15]);
                                 uop_spsr_pc   <= dec_instr[22] && dec_instr[20] && dec_instr[15];
                                 uop_swp_byte  <= dec_instr[22];
@@ -1879,6 +2269,20 @@ module gp32_arm9 (
                             end
                         end
                     end
+                end else begin
+                    // EX is stalled (sh_busy / mul_busy) while EX/MEM shifts into MEM/WB: fold live forwarded operands!
+                    id_ex_rn_val      <= ex_rn_fwd;
+                    id_ex_rm_val      <= ex_rm_fwd;
+                    id_ex_rs_val      <= ex_rs_fwd;
+                    id_ex_rn_eq_em_rd <= 1'b0;
+                    id_ex_rn_eq_em_w1 <= 1'b0;
+                    id_ex_rn_eq_mw_ld <= 1'b0;
+                    id_ex_rm_eq_em_rd <= 1'b0;
+                    id_ex_rm_eq_em_w1 <= 1'b0;
+                    id_ex_rm_eq_mw_ld <= 1'b0;
+                    id_ex_rs_eq_em_rd <= 1'b0;
+                    id_ex_rs_eq_em_w1 <= 1'b0;
+                    id_ex_rs_eq_mw_ld <= 1'b0;
                 end
             end
 
@@ -1888,12 +2292,16 @@ module gp32_arm9 (
             if (any_flush) begin
                 if_pc         <= flush_target_pc;
                 if_thumb      <= flush_target_thumb;
-                if_fetched    <= 1'b0; // M10K will latch flush_target_pc on next edge
+                if_fetched    <= ex_br_fast_accept; // 1 = M10K already latched id_ex_br_target on this edge!
                 if_skid_valid <= 1'b0;
                 if_id_valid   <= 1'b0;
             end else begin
                 // 5a. I-Cache interface: latch initial fetch or advance sequential fetch
-                if (!if_fetched) begin
+                if (ex_br_spec_accept) begin
+                    // Branch in EX was NOT taken, so M10K latched speculative branch target instead of if_seq_pc
+                    if_fetched <= 1'b0;
+                    if (if_accept_icache) if_pc <= if_seq_pc;
+                end else if (!if_fetched) begin
                     if (i_ready) if_fetched <= 1'b1;
                 end else if (if_accept_icache) begin
                     if_pc <= if_seq_pc;
@@ -1918,16 +2326,16 @@ module gp32_arm9 (
                         if_id_thumb        <= if_src_thumb;
                         if_id_instr        <= if_src_thumb ? if_th_arm : if_src_word;
                         if_id_raw_op       <= if_src_thumb ? {16'd0, if_th_half} : if_src_word;
-                        if_id_th_pc_align4 <= if_th_pc_align4;
-                        if_id_th_bl_prefix <= if_th_bl_prefix;
-                        if_id_th_bl_suffix <= if_th_bl_suffix;
-                        if_id_th_is_undef  <= if_th_is_undef;
-                        if_id_ldm_first    <= lowest_set16(if_src_thumb ? if_th_arm[15:0] : if_src_word[15:0]);
+                        if_id_th_pc_align4 <= if_src_thumb && if_th_pc_align4;
+                        if_id_th_bl_prefix <= if_src_thumb && if_th_bl_prefix;
+                        if_id_th_bl_suffix <= if_src_thumb && if_th_bl_suffix;
+                        if_id_th_is_undef  <= if_src_thumb && if_th_is_undef;
+                        if_id_ldm_first    <= lowest_set16(if_src_thumb ? if_th_ldm_mask : if_src_word[15:0]);
                         if_id_pabt         <= if_src_pabt;
                         if_id_pabt_fsr     <= if_src_pabt_fsr;
                         if_skid_valid      <= 1'b0;
-                    end else if (if_fetched && !i_ready) begin
-                        // I-Cache miss bubble into ID while IF holds if_pc
+                    end else begin
+                        // No instruction ready (I-Cache miss OR re-fetching after not-taken speculative branch) -> bubble into ID!
                         if_id_valid <= 1'b0;
                     end
                 end else begin
@@ -1947,7 +2355,7 @@ module gp32_arm9 (
 
     // Debug outputs (exact gp32_top / gp32_debug_osd format)
     logic unused_misc;
-    assign unused_misc      = &{1'b0, id_ex_th_bl_pre, uop_rd, uop_rm};
+    assign unused_misc      = &{1'b0, id_ex_th_bl_pre, uop_rd, uop_rm, alu_res_comb[0], dec_rs_used};
     assign cpu_dispatch     = if_id_valid && !stall_wb && !ex_stall && !load_use_hazard
                            && !pc_load_wait && !ex_flush && !wb_flush && !ex_uop_abort
                            && !wfi_halted && !fiq_take && !irq_take && dec_uop_last;

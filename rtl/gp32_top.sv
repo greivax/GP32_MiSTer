@@ -5,7 +5,8 @@ module gp32_top #(
     parameter int SDRAM_INIT_WAIT = 16000, // 200.0 us at 80.00 MHz (override in sim)
     parameter int SDRAM_REFRESH   = 624,   // 7.80 us at 80.00 MHz
     parameter int RTC_TICK_DIV    = 625000,// 80.00 MHz / 128 Hz RTC base tick
-    parameter bit USE_ARM9        = 1'b1   // 1 = 5-stage pipelined gp32_arm9 + split 16KB I/D caches; 0 = legacy gba_cpu
+    parameter bit USE_ARM9         = 1'b1,  // 1 = 5-stage pipelined gp32_arm9 + split 16KB I/D caches; 0 = legacy gba_cpu
+    parameter bit ENABLE_IRAM_4000 = 1'b1   // 0 = Real S3C2400X01 Bank 0 alias (GP32.sv); 1 = Legacy sim mailbox
 ) (
     input  logic        clk_sys,          // 80.00 MHz master system clock
     input  logic        rst_mem_in,       // Memory/ioctl reset (PLL unlock only — stays low during MiSTer RESET so boot0.rom autoloads!)
@@ -884,7 +885,7 @@ module gp32_top #(
     // =========================================================================
     // 6. S3C2400X 5-Master Bus Arbiter & Memory Map
     // =========================================================================
-    s3c2400_bus u_bus (
+    s3c2400_bus #(.ENABLE_IRAM_4000(ENABLE_IRAM_4000)) u_bus (
         .clk_sys           (clk_sys),
         .rst_sys           (rst_mem),
         .cfg_ram_32mb      (cfg_ram_32mb),

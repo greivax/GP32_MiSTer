@@ -269,7 +269,7 @@ module emu
 	wire eff_select = (status[24] ? raw_start : raw_select) | combo_sel | remap_sel;
 	wire eff_start  = status[24] ? raw_select : raw_start;
 
-	gp32_top gp32_core (
+	gp32_top #(.ENABLE_IRAM_4000(1'b0)) gp32_core (
 		.clk_sys        (clk_sys),
 		.rst_mem_in     (~pll_locked),
 		.rst_in         (core_rst_in),

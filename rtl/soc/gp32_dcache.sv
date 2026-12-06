@@ -60,10 +60,10 @@ module gp32_dcache (
     (* ramstyle = "M10K" *) logic [7:0]  dc_b1  [0:4095]; // 4 KB (4 M10K)
     (* ramstyle = "M10K" *) logic [7:0]  dc_b2  [0:4095]; // 4 KB (4 M10K)
     (* ramstyle = "M10K" *) logic [7:0]  dc_b3  [0:4095]; // 4 KB (4 M10K)
-    (* ramstyle = "M10K" *) logic [12:0] dc_tag [0:1023]; // [12]=valid, [11:0]=sdram_word[25:14] (2 M10K)
+    (* ramstyle = "M10K" *) logic [12:0] dc_tag [0:511];  // 512 x 32B ARM920T lines: [12]=valid, [11:0]=sdram_word[25:14]
 
     logic [11:0] rd_data_addr;
-    logic [9:0]  rd_tag_addr;
+    logic [8:0]  rd_tag_addr;
     logic [31:0] dc_data_q;
     logic [12:0] dc_tag_q;
 
@@ -72,7 +72,7 @@ module gp32_dcache (
     logic [31:0] wr_data_din;
 
     logic        wr_tag_we;
-    logic [9:0]  wr_tag_addr;
+    logic [8:0]  wr_tag_addr;
     logic [12:0] wr_tag_din;
 
     always_ff @(posedge clk_sys) begin
@@ -93,30 +93,17 @@ module gp32_dcache (
 
     // =========================================================================
     // Incoming Address Decode & Byte-Lane Formatting
+    // (Only 7-bit cur_is_sdram is computed before FF; 13-bit lat_is_bios, lat_cacheable,
+    //  and lat_tag derive from registered lat_addr -> cuts ~1.2 ns off u_mmu -> u_dcache!)
     // =========================================================================
-    logic        cur_is_bios;
     logic        cur_is_sdram;
-    logic        cur_cacheable;
-    logic        cur_bufferable;
-    logic [25:2] cur_sdram_word;
+    logic        cur_addr_hi_z;
     logic [3:0]  cur_be;
     logic [31:0] cur_wdata32;
 
     always_comb begin
-        cur_is_bios    = (d_addr[31:19] == 13'h0000);
-        cur_is_sdram   = (d_addr[31:25] == 7'b0000_110);
-        // Our PIPT D-Cache is write-through + hardware-snooped on all M_DMA/M_DL SDRAM writes,
-        // so caching SDRAM reads even on GP32 BIOS C=0,B=0 (RW_NCNB) 0x0C70_0000-0x0C7F_FFFF
-        // (stack + framebuffer) is 100% coherent while keeping MMIO/IRAM strictly uncached!
-        cur_cacheable  = cur_is_sdram || (!d_force_nc && cur_is_bios && bios_loaded && !d_we);
-        // ARM920T B=1 (Bufferable) attribute tracked for telemetry/MMU tests
-        cur_bufferable = d_allow_buf && cur_is_sdram;
-
-        if (cur_is_bios) begin
-            cur_sdram_word = cfg_ram_32mb ? {7'b100_0000, d_addr[18:2]} : {7'b001_0000, d_addr[18:2]};
-        end else begin
-            cur_sdram_word = cfg_ram_32mb ? {1'b0, d_addr[24:2]} : {3'b000, d_addr[22:2]};
-        end
+        cur_is_sdram  = (d_addr[31:25] == 7'b0000_110);
+        cur_addr_hi_z = (d_addr[31:25] == 7'd0);
 
         cur_be      = 4'b1111;
         cur_wdata32 = d_wdata;
@@ -161,10 +148,9 @@ module gp32_dcache (
 
     // =========================================================================
     // 1-Cycle Store-to-Load Bypass Register (Resolves M10K SDP RW Hazard)
+    // Pre-registered lat_byp_be eliminates 12-bit comparator from d_rdata critical path!
     // =========================================================================
-    logic        byp_valid;
-    logic [11:0] byp_word;
-    logic [3:0]  byp_be;
+    logic [3:0]  lat_byp_be;
     logic [31:0] byp_data;
 
     // =========================================================================
@@ -180,10 +166,9 @@ module gp32_dcache (
     dc_state_t   state;
     logic        lat_req;
     logic        lat_we;
-    logic        lat_is_bios;
     logic        lat_is_sdram;
-    logic        lat_cacheable;
-    logic        lat_bufferable;
+    logic        lat_addr_hi_z;
+    logic        lat_allow_buf;
     logic        lat_mmu_nc;
     logic        lat_can_post;
     logic        lat_snoop_killed;
@@ -192,25 +177,30 @@ module gp32_dcache (
     logic [31:0] lat_wdata_raw;
     logic [31:0] lat_wdata32;
     logic [3:0]  lat_be;
+    logic [8:0]  lat_line;       // 512 x 32-byte ARM920T lines = d_addr[13:5]
+    logic [2:0]  lat_word_off;   // 8 words per 32-byte line = d_addr[4:2]
+
+    logic        lat_is_bios;
+    logic        lat_cacheable;
+    logic        lat_bufferable;
     logic [11:0] lat_tag;
-    logic [9:0]  lat_line;
-    logic [1:0]  lat_word_off;
 
     logic [31:0] fill_target_word;
     logic        fill_snooped;
+    logic        fill_half;      // 0 = lower 16B burst (words 0..3), 1 = upper 16B burst (words 4..7)
 
-    // Full / 4-cycle MVA color-alias invalidation sweep
+    // Full (512-cyc) / 4-cycle MVA color-alias invalidation sweep
     logic        inv_busy;
     logic        inv_full;
-    logic [9:0]  inv_idx;
+    logic [8:0]  inv_idx;
     logic        prev_cfg_ram_32mb;
     logic        prev_bios_loaded;
     logic        unused_dc_bits;
-    assign unused_dc_bits = &{1'b0, lat_bufferable, lat_mmu_nc};
+    assign unused_dc_bits = &{1'b0, lat_bufferable, bus_snoop_line[0], cache_flush_mva_lo[0]};
 
     // 1-entry pending bus snoop buffer (in case bus_snoop_valid collides with DC_FILL completion)
     logic        pend_snoop_v;
-    logic [9:0]  pend_snoop_line;
+    logic [8:0]  pend_snoop_line;
 
     logic        snoop_hit_lat;
     logic        snoop_hit_cur;
@@ -226,10 +216,22 @@ module gp32_dcache (
     logic        fill_uses_portb;
 
     always_comb begin
-        snoop_hit_lat = (bus_snoop_valid && (bus_snoop_line == lat_line))
+        // 1-LUT lat_is_bios using pre-registered lat_addr_hi_z (cuts ~1.1 ns off lat_addr -> d_ready -> u_regfile!)
+        lat_is_bios    = lat_addr_hi_z && (lat_addr[24:19] == 6'd0);
+        // PIPT D-Cache is write-through + hardware-snooped on M_DMA/M_DL SDRAM writes
+        lat_cacheable  = lat_is_sdram || (!lat_mmu_nc && lat_is_bios && bios_loaded && !lat_we);
+        // ARM920T B=1 (Bufferable) attribute tracked for telemetry/MMU tests
+        lat_bufferable = lat_allow_buf && lat_is_sdram;
+        if (lat_is_bios) begin
+            lat_tag = cfg_ram_32mb ? {7'b100_0000, lat_addr[18:14]} : {7'b001_0000, lat_addr[18:14]};
+        end else begin
+            lat_tag = cfg_ram_32mb ? {1'b0, lat_addr[24:14]} : {3'b000, lat_addr[22:14]};
+        end
+
+        snoop_hit_lat = (bus_snoop_valid && (bus_snoop_line[9:1] == lat_line))
                      || (pend_snoop_v    && (pend_snoop_line == lat_line));
 
-        fill_uses_portb = (state == DC_FILL) && dc_bus_ready;
+        fill_uses_portb = (state == DC_FILL) && fill_half && dc_bus_ready;
         // Compare against registered wfifo_last_waddr (zero 8:1 mux in critical path!)
         wfifo_can_merge = (wfifo_cnt >= 4'd2) && (wfifo_last_waddr == lat_addr[31:2]);
 
@@ -242,14 +244,11 @@ module gp32_dcache (
         // Pre-registered lat_can_post = (cacheable || bufferable) && is_sdram keeps d_ready razor-fast!
         store_accept = (state == DC_IDLE) && lat_req && lat_we && lat_can_post && !wfifo_full && !inv_busy;
 
-        // Merge 1-cycle store-to-load bypass over M10K read data
-        load_merged_data = dc_data_q;
-        if (byp_valid && (byp_word == {lat_line, lat_word_off})) begin
-            if (byp_be[0]) load_merged_data[7:0]   = byp_data[7:0];
-            if (byp_be[1]) load_merged_data[15:8]  = byp_data[15:8];
-            if (byp_be[2]) load_merged_data[23:16] = byp_data[23:16];
-            if (byp_be[3]) load_merged_data[31:24] = byp_data[31:24];
-        end
+        // Merge 1-cycle store-to-load bypass over M10K read data (pure FF select -> zero comparator in d_rdata!)
+        load_merged_data[7:0]   = lat_byp_be[0] ? byp_data[7:0]   : dc_data_q[7:0];
+        load_merged_data[15:8]  = lat_byp_be[1] ? byp_data[15:8]  : dc_data_q[15:8];
+        load_merged_data[23:16] = lat_byp_be[2] ? byp_data[23:16] : dc_data_q[23:16];
+        load_merged_data[31:24] = lat_byp_be[3] ? byp_data[31:24] : dc_data_q[31:24];
 
         // CPU output handshake (strictly independent of d_adv and d_addr)
         d_ready = 1'b0;
@@ -275,8 +274,8 @@ module gp32_dcache (
     end
 
     always_comb begin
-        snoop_hit_cur = (bus_snoop_valid && (bus_snoop_line == cur_sdram_word[13:4]))
-                     || (pend_snoop_v    && (pend_snoop_line == cur_sdram_word[13:4]));
+        snoop_hit_cur = (bus_snoop_valid && (bus_snoop_line[9:1] == d_addr[13:5]))
+                     || (pend_snoop_v    && (pend_snoop_line == d_addr[13:5]));
 
         accept_new = d_adv && d_ready;
 
@@ -288,13 +287,13 @@ module gp32_dcache (
         d_snoop_next    = store_accept || ((state == DC_NC_WAIT) && lat_we && lat_is_sdram && dc_bus_ready);
         wfifo_empty_out = wfifo_empty;
 
-        // M10K Port A read address
-        rd_data_addr = accept_new ? cur_sdram_word[13:2] : {lat_line, lat_word_off};
-        rd_tag_addr  = accept_new ? cur_sdram_word[13:4] : lat_line;
+        // M10K Port A read address (d_addr[13:2] is identical for BIOS & SDRAM!)
+        rd_data_addr = accept_new ? d_addr[13:2] : {lat_line, lat_word_off};
+        rd_tag_addr  = accept_new ? d_addr[13:5] : lat_line;
 
         // M10K Port B data write: keep wr_data_addr decoupled from tag_hit for 100 MHz M10K timing!
         wr_data_be   = 4'b0000;
-        wr_data_addr = (state == DC_FILL) ? {lat_line, dc_fill_word_idx} : {lat_line, lat_word_off};
+        wr_data_addr = (state == DC_FILL) ? {lat_line, fill_half, dc_fill_word_idx} : {lat_line, lat_word_off};
         wr_data_din  = (state == DC_FILL) ? dc_fill_data : lat_wdata32;
 
         if ((state == DC_FILL) && dc_fill_valid) begin
@@ -305,7 +304,7 @@ module gp32_dcache (
 
         // M10K Port B tag write priority: inv_busy > fill completion > bus snoop invalidation
         wr_tag_we   = 1'b0;
-        wr_tag_addr = 10'd0;
+        wr_tag_addr = 9'd0;
         wr_tag_din  = 13'd0;
 
         if (inv_busy) begin
@@ -322,11 +321,11 @@ module gp32_dcache (
             wr_tag_din  = 13'd0;
         end else if (bus_snoop_valid) begin
             wr_tag_we   = 1'b1;
-            wr_tag_addr = bus_snoop_line;
+            wr_tag_addr = bus_snoop_line[9:1];
             wr_tag_din  = 13'd0;
         end
 
-        // Bus Port Drive (Background Posted Write FIFO drain vs Fill vs Non-Cacheable)
+        // Bus Port Drive (Background Posted Write FIFO drain vs 2-Phase 32B Fill vs Non-Cacheable)
         dc_bus_req   = 1'b0;
         dc_bus_burst = 1'b0;
         dc_bus_we    = 1'b0;
@@ -353,7 +352,7 @@ module gp32_dcache (
                 dc_bus_we    = 1'b0;
                 dc_bus_size  = 2'b10;
                 dc_bus_be_ov = 4'b0000;
-                dc_bus_addr  = {lat_addr[31:4], 4'b0000};
+                dc_bus_addr  = {lat_addr[31:5], fill_half, 4'b0000};
                 dc_bus_wdata = 32'd0;
             end
             DC_NC_WAIT: begin
@@ -375,10 +374,9 @@ module gp32_dcache (
             state             <= DC_IDLE;
             lat_req           <= 1'b0;
             lat_we            <= 1'b0;
-            lat_is_bios       <= 1'b0;
             lat_is_sdram      <= 1'b0;
-            lat_cacheable     <= 1'b0;
-            lat_bufferable    <= 1'b0;
+            lat_addr_hi_z     <= 1'b0;
+            lat_allow_buf     <= 1'b0;
             lat_mmu_nc        <= 1'b0;
             lat_can_post      <= 1'b0;
             lat_snoop_killed  <= 1'b0;
@@ -387,21 +385,19 @@ module gp32_dcache (
             lat_wdata_raw     <= 32'd0;
             lat_wdata32       <= 32'd0;
             lat_be            <= 4'b1111;
-            lat_tag           <= 12'd0;
-            lat_line          <= 10'd0;
-            lat_word_off      <= 2'd0;
+            lat_line          <= 9'd0;
+            lat_word_off      <= 3'd0;
             fill_target_word  <= 32'd0;
             fill_snooped      <= 1'b0;
+            fill_half         <= 1'b0;
             inv_busy          <= 1'b1;
             inv_full          <= 1'b1;
-            inv_idx           <= 10'd0;
+            inv_idx           <= 9'd0;
             prev_cfg_ram_32mb <= cfg_ram_32mb;
             prev_bios_loaded  <= bios_loaded;
             pend_snoop_v      <= 1'b0;
-            pend_snoop_line   <= 10'd0;
-            byp_valid         <= 1'b0;
-            byp_word          <= 12'd0;
-            byp_be            <= 4'd0;
+            pend_snoop_line   <= 9'd0;
+            lat_byp_be        <= 4'd0;
             byp_data          <= 32'd0;
             d_snoop_valid     <= 1'b0;
             d_snoop_line      <= 10'd0;
@@ -421,39 +417,37 @@ module gp32_dcache (
             prev_cfg_ram_32mb <= cfg_ram_32mb;
             prev_bios_loaded  <= bios_loaded;
             d_snoop_valid     <= d_snoop_next;
-            d_snoop_line      <= lat_line;
+            d_snoop_line      <= {lat_line, lat_word_off[2]};
 
-            // Full / 4-cycle MVA color-alias invalidation trigger
+            // Full (512-cyc) / 4-cycle MVA color-alias invalidation trigger
             if (cache_flush || (cfg_ram_32mb != prev_cfg_ram_32mb) || (bios_loaded != prev_bios_loaded)) begin
                 inv_busy     <= 1'b1;
                 inv_full     <= 1'b1;
-                inv_idx      <= 10'd0;
+                inv_idx      <= 9'd0;
                 pend_snoop_v <= 1'b0;
-                byp_valid    <= 1'b0;
             end else if (cache_flush_mva && !(inv_busy && inv_full)) begin
                 inv_busy     <= 1'b1;
                 inv_full     <= 1'b0;
-                inv_idx      <= {2'b00, cache_flush_mva_lo};
-                byp_valid    <= 1'b0;
+                inv_idx      <= {2'b00, cache_flush_mva_lo[7:1]};
             end else if (inv_busy) begin
                 if (inv_full) begin
-                    if (inv_idx == 10'd1023) inv_busy <= 1'b0;
-                    else                     inv_idx  <= inv_idx + 10'd1;
+                    if (inv_idx == 9'd511) inv_busy <= 1'b0;
+                    else                   inv_idx  <= inv_idx + 9'd1;
                 end else begin
-                    if (inv_idx[9:8] == 2'b11) inv_busy <= 1'b0;
-                    else                       inv_idx  <= {inv_idx[9:8] + 2'd1, inv_idx[7:0]};
+                    if (inv_idx[8:7] == 2'b11) inv_busy <= 1'b0;
+                    else                       inv_idx  <= {inv_idx[8:7] + 2'd1, inv_idx[6:0]};
                 end
             end else begin
                 // Manage 1-entry pending snoop buffer
                 if (fill_uses_portb) begin
                     if (bus_snoop_valid) begin
                         pend_snoop_v    <= 1'b1;
-                        pend_snoop_line <= bus_snoop_line;
+                        pend_snoop_line <= bus_snoop_line[9:1];
                     end
                 end else if (pend_snoop_v) begin
                     if (bus_snoop_valid) begin
                         pend_snoop_v    <= 1'b1;
-                        pend_snoop_line <= bus_snoop_line;
+                        pend_snoop_line <= bus_snoop_line[9:1];
                     end else begin
                         pend_snoop_v <= 1'b0;
                     end
@@ -501,16 +495,17 @@ module gp32_dcache (
                 default: ;
             endcase
 
-            // 1-Cycle Store-to-Load Bypass Update
-            if (store_accept && tag_hit) begin
-                byp_valid <= 1'b1;
-                byp_word  <= {lat_line, lat_word_off};
-                byp_be    <= lat_be;
-                byp_data  <= lat_wdata32;
+            // 1-Cycle Store-to-Load Bypass Update (pre-registered against next word address!)
+            if (cache_flush || (cfg_ram_32mb != prev_cfg_ram_32mb) || (bios_loaded != prev_bios_loaded)
+                || (cache_flush_mva && !(inv_busy && inv_full))) begin
+                lat_byp_be <= 4'b0000;
+            end else if (store_accept && tag_hit) begin
+                lat_byp_be <= (!accept_new || (d_addr[13:2] == {lat_line, lat_word_off})) ? lat_be : 4'b0000;
+                byp_data   <= lat_wdata32;
             end else if (accept_new || (state == DC_FILL)) begin
-                byp_valid <= 1'b0;
-            end else if (bus_snoop_valid && byp_valid && (byp_word[11:2] == bus_snoop_line)) begin
-                byp_valid <= 1'b0;
+                lat_byp_be <= 4'b0000;
+            end else if (bus_snoop_valid && (|lat_byp_be) && (lat_line == bus_snoop_line[9:1])) begin
+                lat_byp_be <= 4'b0000;
             end
 
             // Main FSM
@@ -519,10 +514,9 @@ module gp32_dcache (
                     if (accept_new) begin
                         lat_req          <= d_req;
                         lat_we           <= d_we;
-                        lat_is_bios      <= cur_is_bios;
                         lat_is_sdram     <= cur_is_sdram;
-                        lat_cacheable    <= cur_cacheable;
-                        lat_bufferable   <= cur_bufferable;
+                        lat_addr_hi_z    <= cur_addr_hi_z;
+                        lat_allow_buf    <= d_allow_buf;
                         lat_mmu_nc       <= d_force_nc;
                         // All SDRAM writes (including GP32 BIOS C=0,B=0 NCNB framebuffers) safely post &
                         // coalesce in wfifo because DC_IDLE strictly drains wfifo_empty before every NC read,
@@ -534,9 +528,8 @@ module gp32_dcache (
                         lat_wdata_raw    <= d_wdata;
                         lat_wdata32      <= cur_wdata32;
                         lat_be           <= cur_be;
-                        lat_tag          <= cur_sdram_word[25:14];
-                        lat_line         <= cur_sdram_word[13:4];
-                        lat_word_off     <= cur_sdram_word[3:2];
+                        lat_line         <= d_addr[13:5];
+                        lat_word_off     <= d_addr[4:2];
                     end else if (lat_req) begin
                         if (snoop_hit_lat) lat_snoop_killed <= 1'b1;
 
@@ -544,6 +537,7 @@ module gp32_dcache (
                         if (!lat_we && lat_cacheable && !tag_hit) begin
                             if (!inv_busy && wfifo_empty) begin
                                 fill_snooped <= 1'b0;
+                                fill_half    <= 1'b0;
                                 state        <= DC_FILL;
                             end
                         end else if (!lat_cacheable && !(lat_we && lat_can_post) && !(lat_we && lat_is_bios)) begin
@@ -558,11 +552,15 @@ module gp32_dcache (
                     if (snoop_hit_lat || cache_flush || cache_flush_mva || (cfg_ram_32mb != prev_cfg_ram_32mb) || (bios_loaded != prev_bios_loaded)) begin
                         fill_snooped <= 1'b1;
                     end
-                    if (dc_fill_valid && (dc_fill_word_idx == lat_word_off)) begin
+                    if (dc_fill_valid && ({fill_half, dc_fill_word_idx} == lat_word_off)) begin
                         fill_target_word <= dc_fill_data;
                     end
                     if (dc_bus_ready) begin
-                        state <= DC_DONE;
+                        if (!fill_half) begin
+                            fill_half <= 1'b1;
+                        end else begin
+                            state <= DC_DONE;
+                        end
                     end
                 end
 
@@ -584,10 +582,9 @@ module gp32_dcache (
                         state            <= DC_IDLE;
                         lat_req          <= d_req;
                         lat_we           <= d_we;
-                        lat_is_bios      <= cur_is_bios;
                         lat_is_sdram     <= cur_is_sdram;
-                        lat_cacheable    <= cur_cacheable;
-                        lat_bufferable   <= cur_bufferable;
+                        lat_addr_hi_z    <= cur_addr_hi_z;
+                        lat_allow_buf    <= d_allow_buf;
                         lat_mmu_nc       <= d_force_nc;
                         // All SDRAM writes (including GP32 BIOS C=0,B=0 NCNB framebuffers) safely post &
                         // coalesce in wfifo because DC_IDLE strictly drains wfifo_empty before every NC read,
@@ -599,9 +596,8 @@ module gp32_dcache (
                         lat_wdata_raw    <= d_wdata;
                         lat_wdata32      <= cur_wdata32;
                         lat_be           <= cur_be;
-                        lat_tag          <= cur_sdram_word[25:14];
-                        lat_line         <= cur_sdram_word[13:4];
-                        lat_word_off     <= cur_sdram_word[3:2];
+                        lat_line         <= d_addr[13:5];
+                        lat_word_off     <= d_addr[4:2];
                     end
                 end
             endcase

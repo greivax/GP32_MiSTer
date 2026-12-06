@@ -83,29 +83,9 @@ module gp32_icache (
     end
 
     // =========================================================================
-    // Address Classification & SDRAM Word Address Mapping (Matches s3c2400_bus)
-    // =========================================================================
-    logic        cur_is_bios;
-    logic        cur_is_sdram;
-    logic        cur_is_stub;
-    logic        cur_cacheable;
-    logic [25:2] cur_sdram_word;
-
-    always_comb begin
-        cur_is_bios   = (i_addr[31:19] == 13'h0000);
-        cur_is_sdram  = (i_addr[31:25] == 7'b0000_110);
-        cur_is_stub   = cur_is_bios && !bios_loaded;
-        cur_cacheable = cur_is_sdram || (cur_is_bios && bios_loaded);
-
-        if (cur_is_bios) begin
-            cur_sdram_word = cfg_ram_32mb ? {7'b100_0000, i_addr[18:2]} : {7'b001_0000, i_addr[18:2]};
-        end else begin
-            cur_sdram_word = cfg_ram_32mb ? {1'b0, i_addr[24:2]} : {3'b000, i_addr[22:2]};
-        end
-    end
-
-    // =========================================================================
     // FSM & Registered Lookup State
+    // Derived lat_is_bios/lat_is_stub/lat_cacheable/lat_tag from lat_addr FF
+    // (hides 13-bit BIOS compare inside M10K tag read & cuts ~2 ns off u_mmu -> u_icache!)
     // =========================================================================
     typedef enum logic [1:0] {
         IC_IDLE      = 2'd0,
@@ -116,13 +96,16 @@ module gp32_icache (
 
     ic_state_t   state;
     logic        lat_valid;
-    logic        lat_is_stub;
-    logic        lat_cacheable;
     logic        lat_snoop_killed;
     logic [31:0] lat_addr;
-    logic [11:0] lat_tag;
     logic [9:0]  lat_line;
     logic [1:0]  lat_word_off;
+
+    logic        lat_is_bios;
+    logic        lat_is_sdram;
+    logic        lat_is_stub;
+    logic        lat_cacheable;
+    logic [11:0] lat_tag;
 
     logic [31:0] fill_target_word;
     logic        fill_snooped;
@@ -147,11 +130,21 @@ module gp32_icache (
 
     // Split response (i_ready/i_rdata) from request-accept (i_req/i_addr) to avoid event-sim delta loops
     always_comb begin
-        // Check if any incoming or queued snoop matches the currently looked-up line
-        snoop_hit_lat = (d_snoop_valid   && (d_snoop_line   == lat_line))
-                     || (bus_snoop_valid && (bus_snoop_line == lat_line))
-                     || (snoop_q0_v      && (snoop_q0_line  == lat_line))
-                     || (snoop_q1_v      && (snoop_q1_line  == lat_line));
+        lat_is_bios   = (lat_addr[31:19] == 13'h0000);
+        lat_is_sdram  = (lat_addr[31:25] == 7'b0000_110);
+        lat_is_stub   = lat_is_bios && !bios_loaded;
+        lat_cacheable = lat_is_sdram || (lat_is_bios && bios_loaded);
+        if (lat_is_bios) begin
+            lat_tag = cfg_ram_32mb ? {7'b100_0000, lat_addr[18:14]} : {7'b001_0000, lat_addr[18:14]};
+        end else begin
+            lat_tag = cfg_ram_32mb ? {1'b0, lat_addr[24:14]} : {3'b000, lat_addr[22:14]};
+        end
+
+        // 2-LUT conservative live snoop check (8-bit d_snoop_line match + 1-bit rare bus/queue snoops -> cuts ~1.5 ns off i_ready!)
+        snoop_hit_lat = (d_snoop_valid && (d_snoop_line[7:0] == lat_line[7:0]))
+                     || bus_snoop_valid
+                     || snoop_q0_v
+                     || snoop_q1_v;
 
         fill_uses_portb = (state == IC_FILL) && ic_bus_ready;
 
@@ -191,17 +184,18 @@ module gp32_icache (
     end
 
     always_comb begin
-        snoop_hit_cur = (d_snoop_valid   && (d_snoop_line   == cur_sdram_word[13:4]))
-                     || (bus_snoop_valid && (bus_snoop_line == cur_sdram_word[13:4]))
-                     || (snoop_q0_v      && (snoop_q0_line  == cur_sdram_word[13:4]))
-                     || (snoop_q1_v      && (snoop_q1_line  == cur_sdram_word[13:4]));
+        // Compare i_addr[11:4] (within 4KB page offset -> strictly independent of MMU PA[31:12], cuts ~3 ns!)
+        snoop_hit_cur = (d_snoop_valid && (d_snoop_line[7:0] == i_addr[11:4]))
+                     || bus_snoop_valid
+                     || snoop_q0_v
+                     || snoop_q1_v;
 
         accept_new = i_req       && ((state == IC_FILL_DONE) || ((state == IC_IDLE) && (!lat_valid || lat_is_stub || cache_hit)));
         lookup_new = i_lookup_en && ((state == IC_FILL_DONE) || ((state == IC_IDLE) && (!lat_valid || lat_is_stub || cache_hit)));
 
-        // M10K Port A read address (driven by early lookup_new so 20-bit uTLB compare stays off M10K addr!)
-        rd_data_addr  = lookup_new ? cur_sdram_word[13:2] : {lat_line, lat_word_off};
-        rd_tag_addr   = lookup_new ? cur_sdram_word[13:4] : lat_line;
+        // M10K Port A read address (i_addr[13:2] is identical for BIOS & SDRAM -> zero cur_is_bios/cfg_ram mux!)
+        rd_data_addr  = lookup_new ? i_addr[13:2] : {lat_line, lat_word_off};
+        rd_tag_addr   = lookup_new ? i_addr[13:4] : lat_line;
         stub_rom_addr = (i_lookup_en && ((state == IC_FILL_DONE) || (state == IC_IDLE))) ? i_addr[9:2] : lat_addr[9:2];
 
         // M10K Port B data write (during BL=8 fill)
@@ -249,11 +243,8 @@ module gp32_icache (
         if (rst_sys) begin
             state             <= IC_IDLE;
             lat_valid         <= 1'b0;
-            lat_is_stub       <= 1'b0;
-            lat_cacheable     <= 1'b0;
             lat_snoop_killed  <= 1'b0;
             lat_addr          <= 32'd0;
-            lat_tag           <= 12'd0;
             lat_line          <= 10'd0;
             lat_word_off      <= 2'd0;
             fill_target_word  <= 32'd0;
@@ -355,13 +346,10 @@ module gp32_icache (
                 IC_IDLE: begin
                     if (accept_new) begin
                         lat_valid        <= 1'b1;
-                        lat_is_stub      <= cur_is_stub;
-                        lat_cacheable    <= cur_cacheable;
                         lat_snoop_killed <= snoop_hit_cur;
                         lat_addr         <= i_addr;
-                        lat_tag          <= cur_sdram_word[25:14];
-                        lat_line         <= cur_sdram_word[13:4];
-                        lat_word_off     <= cur_sdram_word[3:2];
+                        lat_line         <= i_addr[13:4];
+                        lat_word_off     <= i_addr[3:2];
                     end else if (lat_valid && !lat_is_stub && !cache_hit) begin
                         // Cache miss or non-cacheable fetch (wait if inv_busy still finishing)
                         if (!inv_busy) begin
@@ -398,13 +386,10 @@ module gp32_icache (
                     state <= IC_IDLE;
                     if (i_req) begin
                         lat_valid        <= 1'b1;
-                        lat_is_stub      <= cur_is_stub;
-                        lat_cacheable    <= cur_cacheable;
                         lat_snoop_killed <= snoop_hit_cur;
                         lat_addr         <= i_addr;
-                        lat_tag          <= cur_sdram_word[25:14];
-                        lat_line         <= cur_sdram_word[13:4];
-                        lat_word_off     <= cur_sdram_word[3:2];
+                        lat_line         <= i_addr[13:4];
+                        lat_word_off     <= i_addr[3:2];
                     end else begin
                         lat_valid <= 1'b0;
                     end

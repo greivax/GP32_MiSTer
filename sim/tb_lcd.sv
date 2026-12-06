@@ -621,10 +621,11 @@ module tb_lcd;
         // =====================================================================
         // TEST 8: Milestone 7b — TPAL Temporary Palette 24-bit RGB Override (0x14A0_0050)
         // =====================================================================
-        $display("[TEST 8] TPAL Temporary Palette 24-bit Solid-Color Override...");
+        $display("[TEST 8] TPAL Temporary Palette 24-bit Solid-Color Override (VSYNC-latched)...");
         mmio_write(12'h050, 32'h01_AB_CD_EF); // TPALEN=1, R=0xAB, G=0xCD, B=0xEF
-        // Wait 1 ce_pix edge so registered vga_r/g/b latches the new TPAL color
-        do @(posedge clk_sys); while (!ce_pix);
+        // Wait for next frame start (vblank -> active) so VSYNC-latched reg_tpal_active takes effect
+        while (!vga_vblank) @(posedge clk_sys);
+        while (vga_vblank)  @(posedge clk_sys);
         begin
             int tpal_checked;
             tpal_checked = 0;
@@ -640,7 +641,7 @@ module tb_lcd;
         end
         // Disable TPAL and verify normal framebuffer pixels resume
         mmio_write(12'h050, 32'h00_AB_CD_EF);
-        $display("  PASS: TPAL 24-bit solid-color override verified");
+        $display("  PASS: TPAL VSYNC-latched 24-bit solid-color override verified");
 
         $display("PASS: All s3c2400_lcd tests completed successfully!");
         $finish;
