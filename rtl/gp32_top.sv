@@ -2,11 +2,14 @@
 `timescale 1ns/1ps
 
 module gp32_top #(
-    parameter int SDRAM_INIT_WAIT = 16000, // 200.0 us at 80.00 MHz (override in sim)
-    parameter int SDRAM_REFRESH   = 624,   // 7.80 us at 80.00 MHz
-    parameter int RTC_TICK_DIV    = 625000,// 80.00 MHz / 128 Hz RTC base tick
+    parameter int SDRAM_INIT_WAIT  = 16000, // 200.0 us at 80.00 MHz (13334 at 66.67 MHz; override in sim)
+    parameter int SDRAM_REFRESH    = 624,   // 7.80 us at 80.00 MHz (520 at 66.67 MHz)
+    parameter int RTC_TICK_DIV     = 625000,// 80.00 MHz / 128 Hz (520833 at 66.67 MHz)
     parameter bit USE_ARM9         = 1'b1,  // 1 = 5-stage pipelined gp32_arm9 + split 16KB I/D caches; 0 = legacy gba_cpu
-    parameter bit ENABLE_IRAM_4000 = 1'b1   // 0 = Real S3C2400X01 Bank 0 alias (GP32.sv); 1 = Legacy sim mailbox
+    parameter bit ENABLE_IRAM_4000 = 1'b1,  // 0 = Real S3C2400X01 Bank 0 alias (GP32.sv); 1 = Legacy sim mailbox
+    parameter bit CLK_SYS_66M      = 1'b0,  // 0 = 80.00 MHz (MiSTer); 1 = 66.6667 MHz (Analogue Pocket)
+    parameter bit NO_ROT_FB        = 1'b0,  // 0 = 320x240 rotation FB (MiSTer); 1 = 2-line 240x320 streamer (Pocket)
+    parameter bit ENABLE_DBG_OSD   = 1'b1   // 1 = Include gp32_debug_osd overlay (MiSTer); 0 = Bypass (Pocket)
 ) (
     input  logic        clk_sys,          // 80.00 MHz master system clock
     input  logic        rst_mem_in,       // Memory/ioctl reset (PLL unlock only — stays low during MiSTer RESET so boot0.rom autoloads!)
@@ -509,7 +512,9 @@ module gp32_top #(
     // =========================================================================
     // 1. Clock & Reset Generator (0x1480_0000)
     // =========================================================================
-    gp32_clkgen u_clkgen (
+    gp32_clkgen #(
+        .CLK_SYS_66M (CLK_SYS_66M)
+    ) u_clkgen (
         .clk_sys        (clk_sys),
         .rst_in         (rst_in | dbg_cold_reset),
         .sdram_init_done(sdram_init_done),
@@ -1026,7 +1031,9 @@ module gp32_top #(
     logic [7:0] lcd_vga_r, lcd_vga_g, lcd_vga_b;
     logic       lcd_vga_hs, lcd_vga_vs, lcd_vga_hblank, lcd_vga_vblank;
 
-    s3c2400_lcd u_lcd (
+    s3c2400_lcd #(
+        .NO_ROT_FB (NO_ROT_FB)
+    ) u_lcd (
         .clk_sys      (clk_sys),
         .rst_sys      (rst_sys | periph_soft_rst),
         .ce_pix       (ce_pix),
@@ -1051,64 +1058,85 @@ module gp32_top #(
         .vga_vblank   (lcd_vga_vblank)
     );
 
-    gp32_debug_osd u_dbg_osd (
-        .clk_sys           (clk_sys),
-        .rst_sys           (rst_sys),
-        .ce_pix            (ce_pix),
-        .dbg_hud_mode      (dbg_hud_mode),
-        .dbg_test_pat      (dbg_test_pat),
-        .dbg_cpu_pc        (debug_cpu_pc),
-        .dbg_cpu_opcode    (debug_cpu_opcode),
-        .dbg_cpu_mixed     (debug_cpu_mixed[11:0]),
-        .dbg_insn_count    (dbg_insn_count),
-        .dbg_bios_loaded   (bios_loaded_eff),
-        .dbg_bios_bytes    (dbg_bios_bytes_p),
-        .dbg_bios_word0    (dbg_bios_word0_p),
-        .dbg_gxb_loaded    (gxb_loaded_eff),
-        .dbg_gxb_bytes     (dbg_gxb_bytes_p),
-        .dbg_gxb_word0     (dbg_gxb_word0_p),
-        .dbg_fxe_detected  (dbg_fxe_det_p),
-        .dbg_fxe_keylen    (dbg_fxe_key_p),
-        .dbg_fxe_err       (dbg_fxe_err_p),
-        .dbg_und_count     (dbg_und_count),
-        .dbg_und_pc        (dbg_und_pc),
-        .dbg_und_opcode    (dbg_und_opcode),
-        .dbg_swi_count     (dbg_swi_count),
-        .dbg_swi_num       (dbg_swi_num),
-        .dbg_swi_pc        (dbg_swi_pc),
-        .dbg_cp15_err      (dbg_cp15_err),
-        .dbg_cp15_info     (dbg_cp15_info),
-        .dbg_cp15_mmu_en   (cp15_mmu_en),
-        .dbg_cp15_high_vec (cp15_high_vec),
-        .dbg_unmap_hit     (dbg_unmap_hit),
-        .dbg_unmap_we      (dbg_unmap_we),
-        .dbg_unmap_addr    (dbg_unmap_addr),
-        .dbg_wdt_rst_req   (dbg_wdt_rst_req),
-        .dbg_lcd_envid     (lcd_envid_mon),
-        .dbg_lcd_bpp       (lcd_bpp_mon),
-        .dbg_lcd_fb        (lcd_fb_mon),
-        .dbg_clk_mpll      (clk_mpll_mon),
-        .dbg_smc_present   (~smc_cd_n),
-        .dbg_smc_rnb       (smc_rnb),
-        .dbg_irq           (cpu_irq),
-        .dbg_fiq           (cpu_fiq),
-        .dbg_audio_act     (dbg_audio_act),
-        .dbg_btns          ({btn_start, btn_select, btn_r, btn_l, btn_b, btn_a, btn_right, btn_left, btn_down, btn_up}),
-        .in_r              (lcd_vga_r),
-        .in_g              (lcd_vga_g),
-        .in_b              (lcd_vga_b),
-        .in_hs             (lcd_vga_hs),
-        .in_vs             (lcd_vga_vs),
-        .in_hblank         (lcd_vga_hblank),
-        .in_vblank         (lcd_vga_vblank),
-        .out_r             (vga_r),
-        .out_g             (vga_g),
-        .out_b             (vga_b),
-        .out_hs            (vga_hs),
-        .out_vs            (vga_vs),
-        .out_hblank        (vga_hblank),
-        .out_vblank        (vga_vblank)
-    );
+    generate
+        if (ENABLE_DBG_OSD) begin : gen_dbg_osd
+            gp32_debug_osd u_dbg_osd (
+                .clk_sys           (clk_sys),
+                .rst_sys           (rst_sys),
+                .ce_pix            (ce_pix),
+                .dbg_hud_mode      (dbg_hud_mode),
+                .dbg_test_pat      (dbg_test_pat),
+                .dbg_cpu_pc        (debug_cpu_pc),
+                .dbg_cpu_opcode    (debug_cpu_opcode),
+                .dbg_cpu_mixed     (debug_cpu_mixed[11:0]),
+                .dbg_insn_count    (dbg_insn_count),
+                .dbg_bios_loaded   (bios_loaded_eff),
+                .dbg_bios_bytes    (dbg_bios_bytes_p),
+                .dbg_bios_word0    (dbg_bios_word0_p),
+                .dbg_gxb_loaded    (gxb_loaded_eff),
+                .dbg_gxb_bytes     (dbg_gxb_bytes_p),
+                .dbg_gxb_word0     (dbg_gxb_word0_p),
+                .dbg_fxe_detected  (dbg_fxe_det_p),
+                .dbg_fxe_keylen    (dbg_fxe_key_p),
+                .dbg_fxe_err       (dbg_fxe_err_p),
+                .dbg_und_count     (dbg_und_count),
+                .dbg_und_pc        (dbg_und_pc),
+                .dbg_und_opcode    (dbg_und_opcode),
+                .dbg_swi_count     (dbg_swi_count),
+                .dbg_swi_num       (dbg_swi_num),
+                .dbg_swi_pc        (dbg_swi_pc),
+                .dbg_cp15_err      (dbg_cp15_err),
+                .dbg_cp15_info     (dbg_cp15_info),
+                .dbg_cp15_mmu_en   (cp15_mmu_en),
+                .dbg_cp15_high_vec (cp15_high_vec),
+                .dbg_unmap_hit     (dbg_unmap_hit),
+                .dbg_unmap_we      (dbg_unmap_we),
+                .dbg_unmap_addr    (dbg_unmap_addr),
+                .dbg_wdt_rst_req   (dbg_wdt_rst_req),
+                .dbg_lcd_envid     (lcd_envid_mon),
+                .dbg_lcd_bpp       (lcd_bpp_mon),
+                .dbg_lcd_fb        (lcd_fb_mon),
+                .dbg_clk_mpll      (clk_mpll_mon),
+                .dbg_smc_present   (~smc_cd_n),
+                .dbg_smc_rnb       (smc_rnb),
+                .dbg_irq           (cpu_irq),
+                .dbg_fiq           (cpu_fiq),
+                .dbg_audio_act     (dbg_audio_act),
+                .dbg_btns          ({btn_start, btn_select, btn_r, btn_l, btn_b, btn_a, btn_right, btn_left, btn_down, btn_up}),
+                .in_r              (lcd_vga_r),
+                .in_g              (lcd_vga_g),
+                .in_b              (lcd_vga_b),
+                .in_hs             (lcd_vga_hs),
+                .in_vs             (lcd_vga_vs),
+                .in_hblank         (lcd_vga_hblank),
+                .in_vblank         (lcd_vga_vblank),
+                .out_r             (vga_r),
+                .out_g             (vga_g),
+                .out_b             (vga_b),
+                .out_hs            (vga_hs),
+                .out_vs            (vga_vs),
+                .out_hblank        (vga_hblank),
+                .out_vblank        (vga_vblank)
+            );
+        end else begin : gen_no_dbg_osd
+            logic unused_dbg_osd;
+            assign unused_dbg_osd = &{1'b0,
+                dbg_hud_mode, dbg_test_pat, debug_cpu_pc, debug_cpu_opcode, debug_cpu_mixed[11:0],
+                dbg_insn_count, dbg_bios_bytes_p, dbg_bios_word0_p, dbg_gxb_bytes_p, dbg_gxb_word0_p,
+                dbg_fxe_det_p, dbg_fxe_key_p, dbg_fxe_err_p, dbg_und_count, dbg_und_pc, dbg_und_opcode,
+                dbg_swi_count, dbg_swi_num, dbg_swi_pc, dbg_cp15_err, dbg_cp15_info, dbg_unmap_hit,
+                dbg_unmap_we, dbg_unmap_addr, dbg_wdt_rst_req, lcd_envid_mon, lcd_bpp_mon, lcd_fb_mon,
+                clk_mpll_mon, dbg_audio_act
+            };
+            assign vga_r      = lcd_vga_r;
+            assign vga_g      = lcd_vga_g;
+            assign vga_b      = lcd_vga_b;
+            assign vga_hs     = lcd_vga_hs;
+            assign vga_vs     = lcd_vga_vs;
+            assign vga_hblank = lcd_vga_hblank;
+            assign vga_vblank = lcd_vga_vblank;
+        end
+    endgenerate
 
     // =========================================================================
     // 10. IIS / I2S Stereo Audio Controller (0x1550_8000 / 0x1550_0000)

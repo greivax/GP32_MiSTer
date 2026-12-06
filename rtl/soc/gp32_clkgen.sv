@@ -1,8 +1,10 @@
 // gp32_clkgen.sv — S3C2400X Clock & Power Management (0x1480_0000) + Synchronous NCO Strobes
 `timescale 1ns/1ps
 
-module gp32_clkgen (
-    input  logic        clk_sys,          // 80.00 MHz master system clock
+module gp32_clkgen #(
+    parameter bit CLK_SYS_66M = 1'b0      // 0 = 80.00 MHz (MiSTer), 1 = 66.6667 MHz (200/3 MHz, Analogue Pocket)
+) (
+    input  logic        clk_sys,          // Master system clock (80.00 MHz or 66.6667 MHz)
     input  logic        rst_in,           // External/OSD/PLL async reset (active high)
     input  logic        sdram_init_done,  // Hold rst_cpu until SDRAM initialized
     input  logic        ioctl_download,   // Hold rst_cpu during ioctl download
@@ -10,10 +12,10 @@ module gp32_clkgen (
     output logic        rst_sys,          // Synchronized system reset
     output logic        rst_cpu,          // CPU reset (held 32 cycles after init/download)
 
-    output logic        ce_cpu,           // Synchronous CPU clock enable (<= 80.00 MHz)
-    output logic        ce_hclk,          // Synchronous HCLK enable (<= 80.00 MHz)
-    output logic        ce_pclk,          // Synchronous PCLK enable (<= 80.00 MHz)
-    output logic        ce_pix,           // Fixed 6.667 MHz pixel clock enable (clk_sys / 12)
+    output logic        ce_cpu,           // Synchronous CPU clock enable (<= clk_sys)
+    output logic        ce_hclk,          // Synchronous HCLK enable (<= clk_sys)
+    output logic        ce_pclk,          // Synchronous PCLK enable (<= clk_sys)
+    output logic        ce_pix,           // Fixed 6.667 MHz pixel clock enable (/12 @ 80 MHz, /10 @ 66.67 MHz)
 
     // MMIO Slave (0x1480_0000 - 0x1480_0017)
     input  logic        mmio_sel,
@@ -70,10 +72,15 @@ module gp32_clkgen (
     // -------------------------------------------------------------------------
     // Sequential 28-Cycle Shift-Subtract Divider for Fractional NCO Step
     // -------------------------------------------------------------------------
-    // clk_sys = 80.00 MHz, Fin = 12 MHz.
-    // Slow mode: fclk_raw_step = (12 * 65536) / (80 * div_val) = 786432 / (80 * div_val)
-    // PLL  mode: fclk_raw_step = ((m + 8) * 3 * 65536) / (20 * (p + 2) * (1 << s))
-    localparam logic [21:0] RESET_FCLK_STEP = 22'd9830; // 12.00 MHz at 80 MHz clk_sys
+    // Fin = 12 MHz.
+    // @ 80.0000 MHz (CLK_SYS_66M == 0):
+    //   Slow mode: (12 * 65536) / (80 * div_val)          = 786432 / (80 * div_val)
+    //   PLL  mode: ((m + 8) * 3 * 65536) / (20 * (p + 2) * (1 << s))
+    // @ 66.6667 MHz = 200/3 MHz (CLK_SYS_66M == 1):
+    //   Slow mode: (12 * 65536) / ((200/3) * div_val)     = 589824 / (50 * div_val)
+    //   PLL  mode: ((m + 8) * 9 * 65536) / (50 * (p + 2) * (1 << s))
+    localparam logic [21:0] RESET_FCLK_STEP = CLK_SYS_66M ? 22'd11796 : 22'd9830; // 12.00 MHz
+    localparam logic [3:0]  PIX_DIV_MAX     = CLK_SYS_66M ? 4'd9      : 4'd11;    // 6.6667 MHz ce_pix
 
     logic        div_start;
     logic        div_busy;
@@ -117,15 +124,15 @@ module gp32_clkgen (
 
         m_plus_8 = {1'b0, mpll_m} + 9'd8;
         p_plus_2 = {1'b0, mpll_p} + 7'd2;
-        den_base = ({9'd0, p_plus_2} * 16'd20);
+        den_base = ({9'd0, p_plus_2} * (CLK_SYS_66M ? 16'd50 : 16'd20));
 
         if (slow_bit || !mpll_written) begin
-            // 12 * 65536 = 786,432 (20 bits)
-            next_num_comb = 28'd786432;
-            next_den_comb = {12'd0, slow_div_val} * 16'd80;
+            // 80 MHz: 12 * 65536 / (80 * div); 66.67 MHz: 9 * 65536 / (50 * div)
+            next_num_comb = CLK_SYS_66M ? 28'd589824 : 28'd786432;
+            next_den_comb = {12'd0, slow_div_val} * (CLK_SYS_66M ? 16'd50 : 16'd80);
         end else begin
-            // (m + 8) * 3 * 65536 = ((m+8)*3) << 16 (at most 263*3 = 789 -> 26 bits)
-            next_num_comb = {({3'd0, m_plus_8} * 12'd3), 16'd0};
+            // 80 MHz: ((m+8)*3) << 16 (max 789); 66.67 MHz: ((m+8)*9) << 16 (max 2367, fits 12 bits)
+            next_num_comb = {({3'd0, m_plus_8} * (CLK_SYS_66M ? 12'd9 : 12'd3)), 16'd0};
             case (mpll_s)
                 2'd0: next_den_comb = den_base;
                 2'd1: next_den_comb = {den_base[14:0], 1'b0};
@@ -295,7 +302,7 @@ module gp32_clkgen (
             {ce_hclk, acc_hclk} <= {1'b0, acc_hclk} + hclk_step;
             {ce_pclk, acc_pclk} <= {1'b0, acc_pclk} + pclk_step;
 
-            if (pix_cnt == 4'd11) begin
+            if (pix_cnt == PIX_DIV_MAX) begin
                 pix_cnt <= 4'd0;
                 ce_pix  <= 1'b1;
             end else begin

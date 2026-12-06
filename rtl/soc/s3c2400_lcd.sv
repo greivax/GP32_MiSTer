@@ -1,11 +1,13 @@
 // s3c2400_lcd.sv — S3C2400X LCD Controller, 256x16 Palette RAM & Portrait->Landscape Rotator
 `timescale 1ns/1ps
 
-module s3c2400_lcd (
+module s3c2400_lcd #(
+    parameter bit NO_ROT_FB = 1'b0        // 0 = Full 320x240 rotation FB (MiSTer); 1 = 2-line ping-pong 240x320 streamer (Pocket)
+) (
     input  logic        clk_sys,
     input  logic        rst_sys,
     input  logic        ce_pix,           // 6.67 MHz pixel clock enable
-    input  logic [1:0]  cfg_rot_mode,     // 00=90° CCW Landscape, 01=240x320, 10=270°
+    input  logic [1:0]  cfg_rot_mode,     // 00=90° CCW Landscape, 01=240x320, 10=270° (ignored when NO_ROT_FB=1)
 
     // MMIO Slave (0x14A0_0000 - 0x14A0_07FF, includes Palette RAM at +0x400)
     input  logic        mmio_sel,
@@ -35,7 +37,7 @@ module s3c2400_lcd (
 );
 
     logic unused_ok;
-    assign unused_ok = &{1'b0, mmio_addr[1:0]};
+    assign unused_ok = &{1'b0, mmio_addr[1:0], (NO_ROT_FB ? cfg_rot_mode : 2'b00)};
 
     // =========================================================================
     // Video Timing Parameters (60 Hz @ 6.667 MHz ce_pix)
@@ -135,26 +137,51 @@ module s3c2400_lcd (
     assign mmio_rdata = was_pal_read ? {16'd0, pal_mmio_q} : reg_rdata;
 
     // =========================================================================
-    // 320x240x16-bit Rotation Framebuffer (153.6 KB, inferred M10K)
+    // Framebuffer (NO_ROT_FB=0: 320x240x16b) or 2-Line Ping-Pong Buffer (NO_ROT_FB=1: 512x16b)
     // =========================================================================
-    logic [15:0] rot_fb [0:76799];
     logic        rot_wr_en;
     logic [16:0] rot_wr_addr;
     logic [15:0] rot_wr_data;
     logic [16:0] rd_addr;
     logic [15:0] fb_rd_data;
+    logic [9:0]  hx, vy;
 
-    always_ff @(posedge clk_sys) begin
-        if (rot_wr_en) begin
-            rot_fb[rot_wr_addr] <= rot_wr_data;
-        end
-    end
+    generate
+        if (!NO_ROT_FB) begin : gen_rot_fb
+            logic [15:0] rot_fb [0:76799];
 
-    always_ff @(posedge clk_sys) begin
-        if (ce_pix) begin
-            fb_rd_data <= rot_fb[rd_addr];
+            always_ff @(posedge clk_sys) begin
+                if (rot_wr_en) begin
+                    rot_fb[rot_wr_addr] <= rot_wr_data;
+                end
+            end
+
+            always_ff @(posedge clk_sys) begin
+                if (ce_pix) begin
+                    fb_rd_data <= rot_fb[rd_addr];
+                end
+            end
+        end else begin : gen_line_buf
+            logic [15:0] line_buf [0:511];
+            logic [8:0]  lb_rd_addr;
+            logic        unused_rot_hi;
+
+            assign lb_rd_addr    = {vy[0], hx[7:0]};
+            assign unused_rot_hi = &{1'b0, rot_wr_addr[16:9], rd_addr};
+
+            always_ff @(posedge clk_sys) begin
+                if (rot_wr_en) begin
+                    line_buf[rot_wr_addr[8:0]] <= rot_wr_data;
+                end
+            end
+
+            always_ff @(posedge clk_sys) begin
+                if (ce_pix) begin
+                    fb_rd_data <= line_buf[lb_rd_addr];
+                end
+            end
         end
-    end
+    endgenerate
 
     // =========================================================================
     // Video Raster Timing, Live Status & Portrait->Landscape Coordinate Mapper
@@ -165,24 +192,27 @@ module s3c2400_lcd (
     logic [9:0]  h_sync_start, h_sync_end;
     logic [9:0]  v_sync_start, v_sync_end;
 
-    logic [9:0]  hx, vy;
     logic [9:0]  hx_next, vy_next;
+    logic [8:0]  lat_src_lines;
+    logic [7:0]  lat_src_cols;
     logic [8:0]  virt_sub;        // 0..311 sub-counter (312 * 320 == 416 * 240 exact!)
     logic [9:0]  virt_line;       // 0..319 portrait-equivalent active scanline for LINECNT
     logic [9:0]  linecnt_src;
-    logic        s0_active, s0_hblank, s0_vblank, s0_hs, s0_vs;
-    logic        s1_active, s1_hblank, s1_vblank, s1_hs, s1_vs;
+    logic        s0_active, s0_hblank, s0_vblank, s0_hs, s0_vs, s0_in_src;
+    logic        s1_active, s1_hblank, s1_vblank, s1_hs, s1_vs, s1_in_src;
 
     logic [1:0]  live_hstatus, live_vstatus;
     logic [9:0]  live_linecnt;
     logic        vblank_start_pulse;
+    logic        frame_start_pulse;
+    logic        line_trigger_pulse;
     logic        vsync_start_pulse;
 
     logic [8:0]  rot_mul_a;
     logic [8:0]  rot_add_b;
     logic [16:0] rot_mul_240;
 
-    assign is_portrait = (cfg_rot_mode == 2'b01);
+    assign is_portrait = NO_ROT_FB ? 1'b1 : (cfg_rot_mode == 2'b01);
 
     always_comb begin
         if (is_portrait) begin
@@ -215,6 +245,7 @@ module s3c2400_lcd (
         s0_vblank = (vy >= v_active);
         s0_hs     = (hx >= h_sync_start) && (hx < h_sync_end);
         s0_vs     = (vy >= v_sync_start) && (vy < v_sync_end);
+        s0_in_src = (hx < {2'd0, lat_src_cols}) && (vy < {1'b0, lat_src_lines});
 
         // HSTATUS / VSTATUS: 00=SYNC, 01=BP, 10=ACTIVE, 11=FP
         if (hx < h_active) begin
@@ -288,6 +319,10 @@ module s3c2400_lcd (
         rd_addr     = s0_active ? (rot_mul_240 + {8'd0, rot_add_b}) : 17'd0;
 
         vblank_start_pulse = ce_pix && (hx == 10'd0) && (vy == v_active) && reg_envid;
+        frame_start_pulse  = NO_ROT_FB
+                           ? (ce_pix && (hx == 10'd0) && (vy == (PORT_V_TOTAL - 10'd1)) && reg_envid)
+                           : vblank_start_pulse;
+        line_trigger_pulse = ce_pix && (hx == 10'd0) && (vy < (PORT_V_ACTIVE - 10'd1));
         vsync_start_pulse  = ce_pix && (hx == 10'd0) && (vy == v_sync_start) && reg_envid;
     end
 
@@ -316,6 +351,7 @@ module s3c2400_lcd (
             s1_vblank  <= 1'b1;
             s1_hs      <= 1'b0;
             s1_vs      <= 1'b0;
+            s1_in_src  <= 1'b0;
             vga_r      <= 8'd0;
             vga_g      <= 8'd0;
             vga_b      <= 8'd0;
@@ -349,6 +385,7 @@ module s3c2400_lcd (
             s1_vblank <= s0_vblank;
             s1_hs     <= s0_hs;
             s1_vs     <= s0_vs;
+            s1_in_src <= s0_in_src;
 
             // Stage 1 -> Output
             vga_hs     <= s1_hs;
@@ -361,10 +398,14 @@ module s3c2400_lcd (
                     vga_r <= reg_tpal_active[23:16];
                     vga_g <= reg_tpal_active[15:8];
                     vga_b <= reg_tpal_active[7:0];
-                end else begin
+                end else if (!NO_ROT_FB || s1_in_src) begin
                     vga_r <= exp_r;
                     vga_g <= exp_g;
                     vga_b <= exp_b;
+                end else begin
+                    vga_r <= 8'd0;
+                    vga_g <= 8'd0;
+                    vga_b <= 8'd0;
                 end
             end else begin
                 vga_r <= 8'd0;
@@ -532,19 +573,18 @@ module s3c2400_lcd (
     end
 
     // =========================================================================
-    // Sequential SDRAM DMA Fetcher & Pixel Unpacker (Write side of rot_fb)
+    // Sequential SDRAM DMA Fetcher & Pixel Unpacker (Write side of rot_fb / line_buf)
     // =========================================================================
-    typedef enum logic [1:0] {
+    typedef enum logic [2:0] {
         DMA_IDLE,
         DMA_WAIT,
         DMA_UNPACK,
-        DMA_FLUSH
+        DMA_FLUSH,
+        DMA_WAIT_LINE
     } dma_state_t;
 
     dma_state_t  dma_state;
     logic [31:0] lat_stride_bytes;
-    logic [8:0]  lat_src_lines;
-    logic [7:0]  lat_src_cols;
     logic [3:0]  lat_bppmode;
     logic        lat_hwswp;
     logic        lat_bswp;
@@ -556,6 +596,7 @@ module s3c2400_lcd (
     logic [7:0]  col_cnt;
     logic [4:0]  pix_in_word;
     logic [16:0] fb_line_base;
+    logic [16:0] wr_addr_cur;
 
     logic        fb16_wr_valid;
     logic [16:0] fb16_wr_addr;
@@ -566,6 +607,7 @@ module s3c2400_lcd (
     logic        pal_pipe_valid;
     logic [16:0] pal_pipe_addr;
     logic        flush_wait;
+    logic        line_more;
 
     // Frame geometry / stride helpers
     logic [10:0] calc_raw_lines;
@@ -677,6 +719,7 @@ module s3c2400_lcd (
         endcase
 
         pal_dma_addr = pal_addr_reg;
+        wr_addr_cur  = NO_ROT_FB ? {8'd0, line_cnt[0], col_cnt[7:0]} : (fb_line_base + {9'd0, col_cnt});
 
         rot_wr_en   = fb16_wr_valid | pal_pipe_valid;
         rot_wr_addr = fb16_wr_valid ? fb16_wr_addr : pal_pipe_addr;
@@ -710,6 +753,7 @@ module s3c2400_lcd (
             pal_pipe_valid   <= 1'b0;
             pal_pipe_addr    <= 17'd0;
             flush_wait       <= 1'b0;
+            line_more        <= 1'b0;
         end else begin
             fb16_wr_valid  <= 1'b0;
             pal_s1_valid   <= 1'b0;
@@ -719,8 +763,9 @@ module s3c2400_lcd (
 
             case (dma_state)
                 DMA_IDLE: begin
-                    dma_req <= 1'b0;
-                    if (vblank_start_pulse) begin
+                    dma_req   <= 1'b0;
+                    line_more <= 1'b0;
+                    if (frame_start_pulse) begin
                         lat_stride_bytes <= {19'd0, calc_stride_bytes};
                         lat_src_lines    <= calc_src_lines;
                         lat_src_cols     <= calc_src_cols;
@@ -744,16 +789,22 @@ module s3c2400_lcd (
                         word_buf <= dma_rdata;
                         if (!reg_envid) begin
                             dma_req   <= 1'b0;
+                            line_more <= 1'b0;
                             dma_state <= DMA_FLUSH;
                         end else if (lat_bppmode == 4'b1100) begin
                             // 16bpp fast path: write pixel 0 immediately and pipeline next fetch
                             fb16_wr_valid <= 1'b1;
-                            fb16_wr_addr  <= fb_line_base + {9'd0, col_cnt};
+                            fb16_wr_addr  <= wr_addr_cur;
                             fb16_wr_data  <= unpack_pix16;
 
                             if (col_cnt == (lat_src_cols - 8'd1)) begin
                                 if (line_cnt == (lat_src_lines - 9'd1)) begin
                                     dma_req   <= 1'b0;
+                                    line_more <= 1'b0;
+                                    dma_state <= DMA_FLUSH;
+                                end else if (NO_ROT_FB) begin
+                                    dma_req   <= 1'b0;
+                                    line_more <= 1'b1;
                                     dma_state <= DMA_FLUSH;
                                 end else begin
                                     line_cnt      <= line_cnt + 9'd1;
@@ -798,15 +849,17 @@ module s3c2400_lcd (
                 DMA_UNPACK: begin
                     if (lat_bppmode == 4'b1100) begin
                         fb16_wr_valid <= 1'b1;
-                        fb16_wr_addr  <= fb_line_base + {9'd0, col_cnt};
+                        fb16_wr_addr  <= wr_addr_cur;
                         fb16_wr_data  <= unpack_pix16;
 
                         if (col_cnt == (lat_src_cols - 8'd1)) begin
-                            if (line_cnt == (lat_src_lines - 9'd1)) begin
+                            if ((line_cnt == (lat_src_lines - 9'd1)) || !reg_envid) begin
                                 dma_req   <= 1'b0;
+                                line_more <= 1'b0;
                                 dma_state <= DMA_FLUSH;
-                            end else if (!reg_envid) begin
+                            end else if (NO_ROT_FB) begin
                                 dma_req   <= 1'b0;
+                                line_more <= 1'b1;
                                 dma_state <= DMA_FLUSH;
                             end else begin
                                 line_cnt      <= line_cnt + 9'd1;
@@ -826,13 +879,18 @@ module s3c2400_lcd (
                             dma_state   <= DMA_WAIT;
                         end
                     end else begin
-                        // 1/2/4/8bpp: register palette index (Stage 1); pal_ram read on Stage 2; rot_fb write on Stage 3
+                        // 1/2/4/8bpp: register palette index (Stage 1); pal_ram read on Stage 2; fb write on Stage 3
                         pal_s1_valid <= 1'b1;
-                        pal_s1_addr  <= fb_line_base + {9'd0, col_cnt};
+                        pal_s1_addr  <= wr_addr_cur;
                         pal_addr_reg <= unpack_pal_idx;
 
                         if (col_cnt == (lat_src_cols - 8'd1)) begin
                             if ((line_cnt == (lat_src_lines - 9'd1)) || !reg_envid) begin
+                                line_more  <= 1'b0;
+                                flush_wait <= 1'b1;
+                                dma_state  <= DMA_FLUSH;
+                            end else if (NO_ROT_FB) begin
+                                line_more  <= 1'b1;
                                 flush_wait <= 1'b1;
                                 dma_state  <= DMA_FLUSH;
                             end else begin
@@ -851,6 +909,7 @@ module s3c2400_lcd (
                             pix_in_word   <= 5'd0;
                             cur_word_addr <= cur_word_addr + 32'd4;
                             if (!reg_envid) begin
+                                line_more  <= 1'b0;
                                 flush_wait <= 1'b1;
                                 dma_state  <= DMA_FLUSH;
                             end else begin
@@ -866,17 +925,38 @@ module s3c2400_lcd (
                 end
 
                 DMA_FLUSH: begin
-                    // 2-cycle drain for pipelined palette->rot_fb write
+                    // 2-cycle drain for pipelined palette->fb write
                     dma_req <= 1'b0;
                     if (flush_wait) begin
                         flush_wait <= 1'b0;
+                    end else if (NO_ROT_FB && line_more && reg_envid) begin
+                        dma_state <= DMA_WAIT_LINE;
                     end else begin
                         dma_state <= DMA_IDLE;
                     end
                 end
 
+                DMA_WAIT_LINE: begin
+                    // Streaming portrait mode: wait for start of active scanline to prefetch next line into opposite bank
+                    dma_req <= 1'b0;
+                    if (!reg_envid) begin
+                        line_more <= 1'b0;
+                        dma_state <= DMA_IDLE;
+                    end else if (line_trigger_pulse) begin
+                        line_cnt      <= line_cnt + 9'd1;
+                        col_cnt       <= 8'd0;
+                        cur_line_addr <= next_line_byte;
+                        cur_word_addr <= {next_line_byte[31:2], 2'b00};
+                        pix_in_word   <= next_line_init_pix;
+                        dma_req       <= 1'b1;
+                        dma_addr      <= {next_line_byte[31:2], 2'b00};
+                        dma_state     <= DMA_WAIT;
+                    end
+                end
+
                 default: begin
                     dma_req   <= 1'b0;
+                    line_more <= 1'b0;
                     dma_state <= DMA_IDLE;
                 end
             endcase
